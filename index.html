@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>弁当注文</title>
+<meta name="apple-mobile-web-app-title" content="弁当注文">
+<meta name="robots" content="noindex, nofollow">
+<!-- このファイルは tools/pages/build.mjs が src/user.html から作ります。直接は編集しないでください。 -->
+<script>window.BENTO_API = "https://script.google.com/macros/s/AKfycbxJyjg9QLANFDUdtn2zao0yOaygzRfKAmx2rvmPbalEXeatx0ll7ugPA2xFseDfE-pX/exec";</script>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #fff; --text: #1f2328; --muted: #6b7280; --line: #e3e6ea;
+    --on: #16a34a; --on-bg: #dcfce7; --off-bg: #fff; --closed: #eceef1; --locked: #f3f4f6;
+    --primary: #2563eb; --danger: #dc2626; --sun: #dc2626; --sat: #2563eb;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif; }
+  body { padding: 12px 12px calc(24px + env(safe-area-inset-bottom)); max-width: 560px; margin: 0 auto; }
+  .hidden { display: none !important; }
+  h1 { font-size: 20px; margin: 8px 0 16px; }
+  .card { background: var(--card); border-radius: 14px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  label { display: block; font-size: 14px; color: var(--muted); margin: 14px 0 6px; }
+  select, input { width: 100%; font-size: 18px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; color: var(--text); }
+  input.pin { letter-spacing: 12px; text-align: center; font-size: 26px; }
+  button { font: inherit; border: 0; border-radius: 10px; cursor: pointer; }
+  .btn { width: 100%; margin-top: 18px; padding: 14px; font-size: 17px; font-weight: 600; background: var(--primary); color: #fff; }
+  .btn:disabled { opacity: .5; }
+  .msg { margin-top: 12px; color: var(--danger); font-size: 14px; min-height: 1em; }
+
+  header { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 12px; }
+  header .who { font-size: 17px; font-weight: 600; }
+  header .link { background: none; color: var(--muted); font-size: 14px; padding: 6px 8px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tabs button { flex: 1; padding: 10px; background: #fff; color: var(--text); border: 1px solid var(--line); font-size: 15px; }
+  .tabs button.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .tabs small { display: block; font-size: 12px; opacity: .85; }
+  .note { font-size: 13px; color: var(--muted); margin: 0 2px 10px; line-height: 1.5; }
+
+  .grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; }
+  .wd { text-align: center; font-size: 12px; color: var(--muted); padding: 2px 0 4px; }
+  .wd.sun { color: var(--sun); } .wd.sat { color: var(--sat); }
+  .day { position: relative; min-height: 62px; border-radius: 10px; border: 1px solid var(--line); background: var(--off-bg);
+    padding: 5px 4px; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; user-select: none; }
+  .day .n { font-size: 15px; font-weight: 600; }
+  .day .s { font-size: 11px; margin-top: 4px; line-height: 1.2; text-align: center; word-break: break-all; max-width: 100%; }
+  /* 休みの名前はマスの左右の余白も使う */
+  .day.closed .s { margin-left: -3px; margin-right: -3px; max-width: calc(100% + 6px); }
+  /* 休みの名前が長いとき：文字を小さくしても入らなければ3行で切って「…」 */
+  .day .s.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+  .day.sun .n { color: var(--sun); } .day.sat .n { color: var(--sat); }
+  .day.editable { cursor: pointer; border-color: #cbd5e1; }
+  .day.editable:active { transform: scale(.96); }
+
+  /* 休みの日（種類ごとに色を分ける） */
+  .day.k-sun, .day.k-holiday { background: #ffe4e6; border-color: #fecdd3; }
+  .day.k-sun .n, .day.k-sun .s, .day.k-holiday .n, .day.k-holiday .s { color: #be123c; }
+  .day.k-sat { background: #dbeafe; border-color: #bfdbfe; }
+  .day.k-sat .n, .day.k-sat .s { color: #1d4ed8; }
+  .day.k-closure { background: #ede9fe; border-color: #c4b5fd; }
+  .day.k-closure .n, .day.k-closure .s { color: #6d28d9; }
+  .day.k-holiday .s, .day.k-closure .s { font-weight: 700; }
+
+  /* 注文確定（サーバーに保存済み）：濃い緑に白文字 */
+  .day.on { background: #16a34a; border-color: #15803d; }
+  .day.on .n, .day.on .s { color: #fff; }
+  .day.on .s { font-weight: 700; font-size: 12px; }
+  /* 変更できない日 */
+  .day.locked:not(.on):not(.closed) { background: var(--locked); }
+  .day.locked:not(.on):not(.closed) .n { color: #9ca3af; }
+  .day.locked.on { background: #86efac; border-color: #4ade80; }
+  .day.locked.on .n, .day.locked.on .s { color: #14532d; }
+  .day.today { box-shadow: 0 0 0 3px var(--primary); }
+
+  /* 送信中（まだ確定していない）：しま模様＋点線の枠 */
+  .day.pending { border-width: 2px; border-style: dashed; }
+  .day.pending.to-on { background: repeating-linear-gradient(45deg, #f0fdf4, #f0fdf4 6px, #dcfce7 6px, #dcfce7 12px); border-color: #16a34a; }
+  .day.pending.to-on .n, .day.pending.to-on .s { color: #15803d; }
+  .day.pending.to-off { background: repeating-linear-gradient(45deg, #fff, #fff 6px, #fee2e2 6px, #fee2e2 12px); border-color: #dc2626; }
+  .day.pending.to-off .n, .day.pending.to-off .s { color: #b91c1c; }
+  .day.pending .s { font-weight: 700; font-size: 11px; }
+  /* 確定した瞬間に一度だけ弾ませる */
+  .day.done { animation: pop .45s ease-out; }
+  @keyframes pop { 0% { transform: scale(1); } 40% { transform: scale(1.12); } 100% { transform: scale(1); } }
+
+  .day.empty { border: 0; background: transparent; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: 12px; color: var(--muted); margin-top: 12px; }
+  .legend i { display: inline-block; width: 14px; height: 14px; border-radius: 3px; margin-right: 4px; vertical-align: -3px; border: 1px solid var(--line); }
+  .toast.ok { background: #15803d; }
+  .toast.cancel { background: #b91c1c; }
+
+  .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+    background: rgba(31,35,40,.92); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 14px; max-width: 90%; z-index: 10; }
+  .loading { text-align: center; color: var(--muted); padding: 40px 0; }
+</style>
+</head>
+<body>
+  <div id="loading" class="loading">読み込み中…</div>
+
+  <!-- ログイン -->
+  <div id="login" class="hidden">
+    <h1>弁当注文</h1>
+    <div class="card">
+      <label for="name">氏名</label>
+      <select id="name"><option value="">選んでください</option></select>
+      <label for="pin">PIN（4桁）</label>
+      <input id="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off">
+      <button id="loginBtn" class="btn">ログイン</button>
+      <div id="loginMsg" class="msg"></div>
+    </div>
+  </div>
+
+  <!-- 注文 -->
+  <div id="main" class="hidden">
+    <header>
+      <span class="who" id="who"></span>
+      <button class="link" id="logoutBtn">ログアウト</button>
+    </header>
+    <div class="tabs" id="tabs"></div>
+    <p class="note" id="note"></p>
+    <div class="card">
+      <div class="grid" id="grid"></div>
+      <div class="legend">
+        <span><i style="background:#16a34a;border-color:#15803d"></i>注文確定</span>
+        <span><i style="background:repeating-linear-gradient(45deg,#f0fdf4,#f0fdf4 3px,#dcfce7 3px,#dcfce7 6px);border:1px dashed #16a34a"></i>送信中</span>
+        <span><i></i>注文なし</span>
+        <span><i style="background:var(--locked)"></i>変更不可</span>
+        <span><i style="background:#dbeafe;border-color:#bfdbfe"></i>土曜</span>
+        <span><i style="background:#ffe4e6;border-color:#fecdd3"></i>日曜・祝日</span>
+        <span><i style="background:#ede9fe;border-color:#c4b5fd"></i>休業日</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+<script>
+  const TOKEN_KEY = 'bento_user_token';
+  const WD = ['日', '月', '火', '水', '木', '金', '土'];
+  const $ = (id) => document.getElementById(id);
+  let state = null;       // apiGetMyCalendar の結果
+  let monthIndex = 0;
+  let lastLoaded = 0;
+
+  /**
+   * サーバーの処理を呼ぶ。
+   * GitHub Pages に置いたページ（window.BENTO_API あり）：Apps Script の doPost を fetch で呼ぶ。
+   *   Google のログイン情報（クッキー）は送らない。送ると、アカウントが複数のスマホで開けなくなるため。
+   * Apps Script から開いたページ：これまでどおり google.script.run。
+   */
+  function call(fn, ...args) {
+    if (window.BENTO_API) {
+      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify({ fn, args }), credentials: 'omit', redirect: 'follow' })
+        .then(r => r.json())
+        .then(res => { if (!res.ok) throw new Error(res.error); return res.data; });
+    }
+    return new Promise((resolve, reject) => {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+    });
+  }
+  function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
+  function setToken(t) { try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) {} }
+  function isLoginError(e) { return String(e && e.message || e).indexOf('LOGIN_REQUIRED') >= 0; }
+  /** エラー文。通信の失敗などの技術的な文は、わかりやすい言葉に置き換える */
+  function errText(e) {
+    const m = String(e && e.message || e).replace(/^Error:\s*/, '');
+    if (/NetworkError|Failed to fetch|HTTP 0|ScriptError|Load failed|timed? ?out|Exceeded maximum execution time/i.test(m)) {
+      return '通信できませんでした。電波の良い所で、もう一度お試しください。';
+    }
+    return m;
+  }
+
+  let toastTimer;
+  function toast(msg, kind) {
+    const t = $('toast'); t.textContent = msg; t.classList.remove('hidden', 'ok', 'cancel');
+    if (kind) t.classList.add(kind);
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), 2600);
+  }
+  function show(id) { ['loading', 'login', 'main'].forEach(x => $(x).classList.toggle('hidden', x !== id)); }
+
+  // ---------- ログイン ----------
+  async function showLogin(msg) {
+    setToken('');
+    show('login');
+    $('loginMsg').textContent = msg || '';
+    try {
+      const names = await call('apiGetLoginNames', 'user');
+      const sel = $('name'); const cur = sel.value;
+      sel.innerHTML = '<option value="">選んでください</option>' +
+        names.map(n => `<option value="${n.id}">${escapeHtml(n.name)}</option>`).join('');
+      sel.value = cur;
+    } catch (e) { $('loginMsg').textContent = errText(e); }
+  }
+
+  async function doLogin() {
+    const uid = $('name').value, pin = $('pin').value.trim();
+    if (!uid) return ($('loginMsg').textContent = '氏名を選んでください。');
+    if (!/^\d{4}$/.test(pin)) return ($('loginMsg').textContent = 'PINは4桁の数字です。');
+    $('loginBtn').disabled = true; $('loginMsg').textContent = '';
+    try {
+      const res = await call('apiLogin', 'user', uid, pin);
+      if (!res.ok) { $('loginMsg').textContent = res.message; $('pin').value = ''; return; }
+      setToken(res.token); $('pin').value = '';
+      await load();
+    } catch (e) { $('loginMsg').textContent = errText(e); }
+    finally { $('loginBtn').disabled = false; }
+  }
+
+  async function logout() {
+    const t = getToken(); setToken('');
+    try { await call('apiLogout', t); } catch (e) {}
+    showLogin();
+  }
+
+  // ---------- カレンダー ----------
+  async function load() {
+    try {
+      state = await call('apiGetMyCalendar', getToken());
+      lastLoaded = Date.now();
+      show('main');
+      render();
+    } catch (e) {
+      if (isLoginError(e)) showLogin();
+      else if (!state) showError(errText(e));
+      else { show('main'); toast(errText(e)); }
+    }
+  }
+
+  function dl() { return state.deadlineText || state.deadline; }
+
+  /** 読み込めなかったときの画面（やり直しボタン付き） */
+  function showError(msg) {
+    const box = $('loading');
+    box.innerHTML = '';
+    const p = document.createElement('div'); p.textContent = msg; p.style.marginBottom = '14px';
+    const b = document.createElement('button'); b.className = 'btn'; b.textContent = 'もう一度読み込む'; b.style.maxWidth = '260px';
+    b.addEventListener('click', () => { box.textContent = '読み込み中…'; load(); });
+    box.append(p, b);
+    show('loading');
+  }
+
+  /** 端末の時計での日本時間の日付（yyyy-mm-dd） */
+  function jstToday() { return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tokyo' }).format(new Date()); }
+
+  function render() {
+    $('who').textContent = state.name + ' さん';
+    $('tabs').innerHTML = state.months.map((m, i) =>
+      `<button class="${i === monthIndex ? 'active' : ''}" data-i="${i}">${m.y}年${m.m}月<small>注文 ${m.count} 食</small></button>`).join('');
+    $('note').textContent = `日付をタップすると「注文あり／なし」が切り替わります。当日分は${dl()}まで変更できます。`;
+    const month = state.months[monthIndex];
+    const first = month.days[0].wd;
+    let html = WD.map((w, i) => `<div class="wd ${i === 0 ? 'sun' : i === 6 ? 'sat' : ''}">${w}</div>`).join('');
+    for (let i = 0; i < first; i++) html += '<div class="day empty"></div>';
+    month.days.forEach((d, i) => {
+      const cls = ['day'];
+      if (d.wd === 0) cls.push('sun'); if (d.wd === 6) cls.push('sat');
+      if (!d.business) cls.push('closed', 'k-' + (d.kind || (d.wd === 6 ? 'sat' : 'sun')));
+      if (d.pending) cls.push('pending', d.ordered ? 'to-on' : 'to-off');
+      else if (d.ordered) cls.push('on');
+      cls.push(d.editable ? 'editable' : 'locked');
+      if (d.today) cls.push('today');
+      if (d.flash) { cls.push('done'); d.flash = false; }
+      // 土日は「休み」ではなく曜日名を出す（祝日・休業日は名前を出す）
+      const s = !d.business ? (d.label || (d.kind === 'sat' ? '土曜' : d.kind === 'sun' ? '日曜' : '休み'))
+        : d.pending ? (d.ordered ? '注文中…' : '取消中…')
+        : d.ordered ? '✓ 注文' : '';
+      html += `<div class="${cls.join(' ')}" data-i="${i}"><span class="n">${d.d}</span><span class="s">${escapeHtml(s)}</span></div>`;
+    });
+    $('grid').innerHTML = html;
+    fitLabels();
+  }
+
+  /**
+   * 休みの名前がマスに収まるよう、文字を小さくする（最小 8px）。
+   * 高さは「11px の文字で2行分」に収める（小さい文字なら3行入る）。それでも入らなければ「…」で切る。
+   * 全部の名前は、マスをタップしたときのメッセージで見られる。
+   */
+  function fitLabels() {
+    const LIMIT = 29;
+    document.querySelectorAll('#grid .day.closed .s').forEach(el => {
+      el.classList.remove('clamp'); el.style.fontSize = ''; el.style.lineHeight = '';
+      let f = 11;
+      while (el.scrollHeight > LIMIT && f > 8) { f -= 0.5; el.style.fontSize = f + 'px'; el.style.lineHeight = '1.15'; }
+      if (el.scrollHeight > LIMIT) el.classList.add('clamp');
+    });
+  }
+  let fitTimer;
+  window.addEventListener('resize', () => { clearTimeout(fitTimer); fitTimer = setTimeout(fitLabels, 150); });
+
+  async function toggle(i) {
+    const month = state.months[monthIndex];
+    const d = month.days[i];
+    if (d.pending) return;
+    if (!d.business && d.ordered) return toast(`この日は${d.label ? `「${d.label}」で` : ''}お休みになりましたが、注文が残っています。担当者に連絡してください。`);
+    if (!d.business) return toast(d.label ? `この日はお休みです（${d.label}）。` : d.kind === 'sat' ? '土曜日は注文できません。' : d.kind === 'sun' ? '日曜日は注文できません。' : 'この日はお休みです。');
+    if (!d.editable) return toast(d.today ? `当日分の変更は${dl()}までです。` : 'この日は変更できません。');
+    const next = !d.ordered;
+    d.ordered = next; d.pending = true; month.count += next ? 1 : -1;
+    render();
+    try {
+      await call('apiSetMyOrder', getToken(), d.date, next);
+      d.flash = true;
+      const label = `${month.m}月${d.d}日（${WD[d.wd]}）`;
+      toast(next ? `✓ ${label} の注文を確定しました` : `${label} の注文を取り消しました`, next ? 'ok' : 'cancel');
+    } catch (e) {
+      d.ordered = !next; month.count += next ? -1 : 1;
+      if (isLoginError(e)) { d.pending = false; return showLogin('ログインし直してください。'); }
+      toast(errText(e));
+      if (/まで|変更できません/.test(errText(e))) d.editable = false;
+    } finally {
+      d.pending = false; render();
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // ---------- イベント ----------
+  $('loginBtn').addEventListener('click', doLogin);
+  $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+  $('logoutBtn').addEventListener('click', () => { if (confirm('ログアウトしますか？')) logout(); });
+  $('tabs').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    monthIndex = +b.dataset.i; render();
+  });
+  $('grid').addEventListener('click', e => {
+    const c = e.target.closest('.day[data-i]'); if (c) toggle(+c.dataset.i);
+  });
+  // しばらくして画面に戻ってきたら最新にする（締切の反映など）
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state && Date.now() - lastLoaded > 60000) load();
+  });
+  // 開いたまま日付が変わったら、読み直して「今日」や締切を新しくする
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && state && state.today !== jstToday() && Date.now() - lastLoaded > 60000) load();
+  }, 60000);
+
+  if (getToken()) load(); else showLogin();
+</script>
+</body>
+</html>
