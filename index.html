@@ -164,7 +164,12 @@
         .then(text => {
           // Google 側が混み合っているときなどは、データの代わりにエラーのページが返ってくる
           let res;
-          try { res = JSON.parse(text); } catch (e) { throw new Error('サーバーが混み合っています。少し待ってから、もう一度お試しください。'); }
+          try { res = JSON.parse(text); } catch (e) {
+            console.warn('サーバーの応答がデータではありません', fn, text.slice(0, 300));
+            throw new Error(/function not found|見つかりません/i.test(text)
+              ? 'サーバーの設定が古いようです。管理者に連絡してください。'
+              : 'サーバーが混み合っているか、時間がかかりすぎました。少し待ってから、もう一度お試しください。');
+          }
           if (!res.ok) throw new Error(res.error);
           return res.data;
         });
@@ -202,7 +207,7 @@
       const names = await call('apiGetLoginNames', 'user');
       const sel = $('name'); const cur = sel.value;
       sel.innerHTML = '<option value="">選んでください</option>' +
-        names.map(n => `<option value="${n.id}">${escapeHtml(n.name)}</option>`).join('');
+        names.map(n => `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name)}</option>`).join('');
       sel.value = cur;
     } catch (e) { $('loginMsg').textContent = errText(e); }
   }
@@ -322,6 +327,7 @@
       if (isLoginError(e)) { d.pending = false; return showLogin('ログインし直してください。'); }
       toast(errText(e));
       if (/まで|変更できません/.test(errText(e))) d.editable = false;
+      if (/通信できません|混み合って|時間がかかり/.test(errText(e))) { d.pending = false; setTimeout(load, 1500); }
     } finally {
       d.pending = false; render();
     }

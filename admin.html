@@ -294,7 +294,12 @@
         .then(text => {
           // Google 側が混み合っているときなどは、データの代わりにエラーのページが返ってくる
           let res;
-          try { res = JSON.parse(text); } catch (e) { throw new Error('サーバーが混み合っています。少し待ってから、もう一度お試しください。'); }
+          try { res = JSON.parse(text); } catch (e) {
+            console.warn('サーバーの応答がデータではありません', fn, text.slice(0, 300));
+            throw new Error(/function not found|見つかりません/i.test(text)
+              ? 'サーバーの設定が古いようです。管理者に連絡してください。'
+              : 'サーバーが混み合っているか、時間がかかりすぎました。少し待ってから、もう一度お試しください。');
+          }
           if (!res.ok) throw new Error(res.error);
           return res.data;
         });
@@ -335,12 +340,13 @@
     setTok(''); show('login'); $('loginMsg').textContent = msg || '';
     try {
       const names = await call('apiGetLoginNames', 'admin');
-      $('lname').innerHTML = '<option value="">選んでください</option>' + names.map(n => `<option value="${n.id}">${esc(n.name)}</option>`).join('');
+      $('lname').innerHTML = '<option value="">選んでください</option>' + names.map(n => `<option value="${esc(n.id)}">${esc(n.name)}</option>`).join('');
     } catch (e) { $('loginMsg').textContent = errText(e); }
   }
   async function doLogin() {
     const uid = $('lname').value, pin = $('lpin').value.trim();
     if (!uid) return ($('loginMsg').textContent = '氏名を選んでください。');
+    if (!/^[0-9０-９]{4}$/.test(pin)) return ($('loginMsg').textContent = 'PINは4桁の数字です。');
     $('loginBtn').disabled = true; $('loginMsg').textContent = '';
     try {
       const r = await call('apiLogin', 'admin', uid, pin);
@@ -472,7 +478,10 @@
       const label = `${r.name}　${mon.m}月${di + 1}日（${WD[d.wd]}）`;
       toast(next ? `✓ ${label} の注文を確定しました` : `${label} の注文を取り消しました`, next ? 'ok' : 'cancel');
       monFlash[key] = true;
-    } catch (err) { r.orders[di] = !next; toast(errText(err)); }
+    } catch (err) {
+      r.orders[di] = !next; toast(errText(err));
+      if (/通信できません|混み合って|時間がかかり/.test(errText(err))) setTimeout(loadMonth, 1500); // 保存できていたかもしれないので読み直す
+    }
     delete monPending[key];
     if (month === mon) renderMonth();
   });
@@ -512,9 +521,9 @@
         <td>${u.role === '管理者' ? '<span class="tag">管理者</span>' : '利用者'}</td>
         <td>${u.active ? '有効' : '<span class="tag off">無効</span>'} ${u.locked ? '<span class="tag lock">ロック中</span>' : ''}</td>
         <td class="row">
-          <button class="small" data-act="edit" data-id="${u.id}">編集</button>
-          ${u.locked ? `<button class="small" data-act="unlock" data-id="${u.id}">ロック解除</button>` : ''}
-          <button class="small danger" data-act="del" data-id="${u.id}">削除</button>
+          <button class="small" data-act="edit" data-id="${esc(u.id)}">編集</button>
+          ${u.locked ? `<button class="small" data-act="unlock" data-id="${esc(u.id)}">ロック解除</button>` : ''}
+          <button class="small danger" data-act="del" data-id="${esc(u.id)}">削除</button>
         </td></tr>`).join('');
   }
   function resetUserForm() {
@@ -534,6 +543,10 @@
     try {
       const r = await api('apiAdminSaveUser', { id: editingId, name: $('uName').value, pin: $('uPin').value, role: $('uRole').value, active: $('uActive').checked });
       init.users = r.users;
+      if (r.selfLoggedOut) {
+        alert('ご自分の PIN などを変更したため、ログインし直してください。');
+        return showLogin('新しい PIN でログインしてください。');
+      }
       toast((editingId ? '更新しました。' : '追加しました。') + (r.canceled ? `今後の注文 ${r.canceled} 件を取り消しました。` : ''));
       resetUserForm(); renderUsers();
     } catch (e) { $('uMsg').textContent = errText(e); }
@@ -594,7 +607,7 @@
     $('cTable').innerHTML = '<tr><th>期間</th><th>種別</th><th>名前（メモ）</th><th style="width:150px"></th></tr>' +
       (cs.length ? cs.map(c => `<tr><td>${c.start.replace(/-/g, '/')} 〜 ${c.end.replace(/-/g, '/')}</td>
         <td>${c.type === '営業' ? '<span class="tag">営業</span>' : '<span class="tag off">休業</span>'}</td>
-        <td>${esc(c.memo)}</td><td class="row"><button class="small" data-act="edit" data-id="${c.id}">編集</button><button class="small danger" data-act="del" data-id="${c.id}">削除</button></td></tr>`).join('')
+        <td>${esc(c.memo)}</td><td class="row"><button class="small" data-act="edit" data-id="${esc(c.id)}">編集</button><button class="small danger" data-act="del" data-id="${esc(c.id)}">削除</button></td></tr>`).join('')
         : '<tr><td colspan="4" class="muted">登録はありません。</td></tr>');
   }
   function renderHolidays() {
