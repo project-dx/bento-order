@@ -287,10 +287,17 @@
    *   Google のログイン情報（クッキー）は送らない。送ると、アカウントが複数のブラウザで開けなくなるため。
    * Apps Script から開いたページ：これまでどおり google.script.run。
    */
+  // 通信の待ち時間の上限（通信が終わらないまま止まるのを防ぐ）。ふつうはサーバーの順番待ち（最長30秒）より長く、
+  // Excel の書き出しや CSV の登録など時間のかかる処理は、Apps Script の実行の上限（6分）より長くする
+  const SLOW_FNS = ['apiAdminExportMonth', 'apiAdminExportRange', 'apiAdminExportAll', 'apiAdminCsvCommit', 'apiAdminSaveUser', 'apiAdminDeleteUser', 'apiAdminSaveClosure', 'apiAdminDeleteClosure', 'apiAdminRefreshHolidays', 'apiAdminManual'];
   function call(fn, ...args) {
     if (window.BENTO_API) {
-      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify({ fn, args }), credentials: 'omit', redirect: 'follow' })
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl && setTimeout(() => ctrl.abort(), SLOW_FNS.includes(fn) ? 380000 : 45000);
+      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify({ fn, args }), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
         .then(r => r.text())
+        .catch(e => { throw ctrl && ctrl.signal.aborted ? new Error('timed out') : e; })
+        .finally(() => clearTimeout(timer))
         .then(text => {
           // Google 側が混み合っているときなどは、データの代わりにエラーのページが返ってくる
           let res;
@@ -481,7 +488,13 @@
     const next = !r.orders[di];
     r.orders[di] = next; monPending[key] = true; monInflight++; renderMonth();
     try {
-      await api('apiAdminSetOrder', r.id, d.date, next);
+      // 通信の失敗なら1回だけ自動でやり直す（保存はできたのに返事だけが届かないことがある。2回送っても結果は同じ）
+      try { await api('apiAdminSetOrder', r.id, d.date, next); }
+      catch (e1) {
+        if (!/通信できません|混み合って|時間がかかり/.test(errText(e1))) throw e1;
+        await new Promise(ok => setTimeout(ok, 1500));
+        await api('apiAdminSetOrder', r.id, d.date, next);
+      }
       const label = `${r.name}　${mon.m}月${di + 1}日（${WD[d.wd]}）`;
       toast(next ? `✓ ${label} の注文を確定しました` : `${label} の注文を取り消しました`, next ? 'ok' : 'cancel');
       monFlash[key] = true;

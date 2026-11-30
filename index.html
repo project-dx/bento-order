@@ -157,10 +157,17 @@
    *   Google のログイン情報（クッキー）は送らない。送ると、アカウントが複数のスマホで開けなくなるため。
    * Apps Script から開いたページ：これまでどおり google.script.run。
    */
+  // 通信の待ち時間の上限。スマホのアプリを裏に回したときなどに、通信が終わらないまま止まることがある
+  // （2026-11-30 に「取消中…」のまま動かなくなった）。サーバーの順番待ち（最長30秒）より長くしておく
+  const CALL_TIMEOUT_MS = 45000;
   function call(fn, ...args) {
     if (window.BENTO_API) {
-      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify({ fn, args }), credentials: 'omit', redirect: 'follow' })
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl && setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
+      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify({ fn, args }), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
         .then(r => r.text())
+        .catch(e => { throw ctrl && ctrl.signal.aborted ? new Error('timed out') : e; })
+        .finally(() => clearTimeout(timer))
         .then(text => {
           // Google 側が混み合っているときなどは、データの代わりにエラーのページが返ってくる
           let res;
@@ -329,7 +336,7 @@
     inflight++;
     render();
     try {
-      await call('apiSetMyOrder', getToken(), d.date, next);
+      await saveOrder(d.date, next);
       d.flash = true;
       const label = `${month.m}月${d.d}日（${WD[d.wd]}）`;
       toast(next ? `✓ ${label} の注文を確定しました` : `${label} の注文を取り消しました`, next ? 'ok' : 'cancel');
@@ -338,11 +345,28 @@
       if (isLoginError(e)) { d.pending = false; return showLogin('ログインし直してください。'); }
       toast(errText(e));
       if (/まで|変更できません/.test(errText(e))) d.editable = false;
-      if (/通信できません|混み合って|時間がかかり/.test(errText(e))) { d.pending = false; setTimeout(load, 1500); }
+      // やり直しても届かなかったとき：保存できていたかもしれないので、読み直して本当の状態を出す
+      if (isNetError(e)) { d.pending = false; setTimeout(load, 1500); }
     } finally {
       d.pending = false; inflight--; writeGen++;
       if (inflight === 0 && reloadAfterWrites) { reloadAfterWrites = false; if (getToken()) load(); }
       render();
+    }
+  }
+
+  function isNetError(e) { return /通信できません|混み合って|時間がかかり/.test(errText(e)); }
+
+  /**
+   * 注文を保存する。通信の失敗なら1回だけ自動でやり直す。
+   * Google 側の一時的な不調で、保存はできたのに返事だけが届かないことがある（2026-11-30 に実際に起きた）。
+   * 「その日を注文あり／なしにする」処理なので、2回送っても結果は同じ。
+   */
+  async function saveOrder(date, value) {
+    try { return await call('apiSetMyOrder', getToken(), date, value); }
+    catch (e) {
+      if (!isNetError(e)) throw e;
+      await new Promise(r => setTimeout(r, 1500));
+      return await call('apiSetMyOrder', getToken(), date, value);
     }
   }
 
