@@ -287,23 +287,44 @@
    *   Google のログイン情報（クッキー）は送らない。送ると、アカウントが複数のブラウザで開けなくなるため。
    * Apps Script から開いたページ：これまでどおり google.script.run。
    */
-  // 通信の待ち時間の上限（通信が終わらないまま止まるのを防ぐ）。ふつうはサーバーの順番待ち（最長30秒）より長く、
-  // Excel の書き出しや CSV の登録など時間のかかる処理は、Apps Script の実行の上限（6分）より長くする
-  const SLOW_FNS = ['apiAdminExportMonth', 'apiAdminExportRange', 'apiAdminExportAll', 'apiAdminCsvCommit', 'apiAdminSaveUser', 'apiAdminDeleteUser', 'apiAdminSaveClosure', 'apiAdminDeleteClosure', 'apiAdminRefreshHolidays', 'apiAdminManual'];
   // Apps Script はときどき、返事をしないまま止まる（2026-11-30 に手元で試すと3回に1回ほど。ふだんは2秒ほどで返る）。
-  // 何度送っても結果が同じ処理（読み込み・注文のあり／なし・ログインなど）は、20秒で見切って自動で送り直す（最大3回）。
-  // 見切った古い送信があとで届いても、サーバーは期限切れとして書き込まない（deadline）
-  const TRY_MS = 20000, TRIES = 3;
-  const RETRY_FNS = ['apiGetLoginNames', 'apiLogin', 'apiLogout', 'apiGetMyCalendar', 'apiSetMyOrder',
-    'apiAdminInit', 'apiAdminDay', 'apiAdminMonth', 'apiAdminSetOrder', 'apiAdminUnlock', 'apiAdminCsvPreview'];
+  // そのため処理ごとに「1回で待つ時間」と「送り直す回数」を決めておき、止まったら見切って自動で送り直す。
+  // 見切った古い送信があとで届いても、サーバーは期限切れとして書き込まない（deadline）。
+  // - 何度送っても結果が同じ処理（読み込み・注文のあり／なし・ログインなど）：20秒 × 3回
+  // - 2回実行すると困る処理（利用者・CSV・休業日の登録や削除）：受付番号（reqId）を付けて 60秒 × 3回。
+  //   サーバーは同じ受付番号の2回目を実行せず、1回目の結果を返す（Code.js の runOnce_）
+  // - マニュアル・祝日の更新（何度送っても同じ。少し時間がかかる）：60秒 × 2回
+  // - Excel の書き出し：月数に合わせて待つ時間を決め（最大6分）、2〜3回まで送り直す
+  const RETRY_FNS = ['apiGetLoginNames', 'apiLogin', 'apiLogout', 'apiAdminInit', 'apiAdminDay', 'apiAdminMonth', 'apiAdminSetOrder', 'apiAdminUnlock', 'apiAdminCsvPreview'];
+  const ONCE_FNS = ['apiAdminSaveUser', 'apiAdminDeleteUser', 'apiAdminCsvCommit', 'apiAdminSaveClosure', 'apiAdminDeleteClosure'];
+  function monthsBetween(a, b) { const [y1, m1] = String(a).split('-').map(Number), [y2, m2] = String(b).split('-').map(Number); return Math.max(1, (y2 - y1) * 12 + (m2 - m1) + 1) || 1; }
+  function policy(fn, args) {
+    if (RETRY_FNS.includes(fn)) return { ms: 20000, tries: 3 };
+    if (ONCE_FNS.includes(fn)) return { ms: 60000, tries: 3, once: true };
+    if (fn === 'apiAdminManual' || fn === 'apiAdminRefreshHolidays') return { ms: 60000, tries: 2 };
+    // Excel の書き出し：何度送っても同じ（ない月シートを作るのはロックの中で、2回目は作られたものを使う）。
+    // 止まったときに6分待たないよう、月数に合わせた時間で見切って送り直す（90秒＋1か月8秒。最大6分）
+    if (fn === 'apiAdminExportMonth') return { ms: 90000, tries: 3 };
+    if (fn === 'apiAdminExportRange') return { ms: Math.min(360000, 90000 + 8000 * monthsBetween(args[1], args[2])), tries: 3 };
+    if (fn === 'apiAdminExportAll') return { ms: 240000, tries: 2 };
+    return { ms: 45000, tries: 1 };
+  }
   let clockOffset = null; // サーバーの時計 − この端末の時計（ミリ秒）
+  // 次の呼び出しに付ける進み具合の番号（Excel の書き出しだけ。downloadXlsx が api() の直前に入れ、call が受け取って消す）
+  let nextProgressId = null;
+  function randomHex() { return Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join(''); }
   function call(fn, ...args) {
+    const progressId = nextProgressId; nextProgressId = null;
     if (window.BENTO_API) {
-      const retry = RETRY_FNS.includes(fn);
-      const ms = retry ? TRY_MS : (SLOW_FNS.includes(fn) ? 380000 : 45000);
-      const attempt = (k) => post(fn, args, ms).catch(e => {
+      const p = policy(fn, args);
+      // 受付番号：送り直しても同じ番号を使う
+      const extra = { reqId: p.once ? randomHex() : undefined, progressId: progressId || undefined };
+      const attempt = (k) => post(fn, args, p.ms, extra).catch(e => {
         const m = String(e && e.message || e);
-        if (!retry || k >= TRIES || !/timed out|Failed to fetch|NetworkError|Load failed|混み合っているか|時間がかかりすぎたため/i.test(m)) throw e;
+        const net = /timed out|Failed to fetch|NetworkError|Load failed|混み合っているか|時間がかかりすぎたため/i.test(m);
+        // 登録や削除は、返事が届かなかっただけで実は済んでいることがある。確かめ方を伝える
+        if (net && k >= p.tries && p.once) throw new Error('通信できませんでした。登録・削除が済んでいる場合があります。画面を読み込み直して確かめてから、必要ならもう一度操作してください。');
+        if (k >= p.tries || !net) throw e;
         console.warn('返事がないため送り直します', fn, k + 1 + '回目');
         return new Promise(ok => setTimeout(ok, 800)).then(() => attempt(k + 1));
       });
@@ -314,12 +335,14 @@
     });
   }
   /** 1回だけ送る（ms ミリ秒で見切る） */
-  function post(fn, args, ms) {
+  function post(fn, args, ms, extra) {
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = ctrl && setTimeout(() => ctrl.abort(), ms);
     // 見切る5秒前の時刻（サーバーの時計）を一緒に送る。それを過ぎて届いた送信は、サーバーが書き込まずに捨てる
     // （遅れて届いた古い送信が、そのあとの操作を上書きしないように）。時計のずれがわかるまでは送らない
     const body = { fn, args };
+    if (extra && extra.reqId) body.reqId = extra.reqId;
+    if (extra && extra.progressId) body.progressId = extra.progressId;
     if (clockOffset !== null) body.deadline = Date.now() + clockOffset + ms - 5000;
     return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify(body), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
       .then(r => r.text())
@@ -368,6 +391,28 @@
   function addDays(date, k) { const [y, m, d] = date.split('-').map(Number); const t = new Date(Date.UTC(y, m - 1, d + k)); return t.toISOString().slice(0, 10); }
   function addMonths(ym, k) { let [y, m] = ym.split('-').map(Number); m += k; while (m > 12) { m -= 12; y++; } while (m < 1) { m += 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; }
 
+  /**
+   * 処理中のボタン：押せなくして「保存中…」などに変え、3秒を過ぎたら待った秒数も出す（止まっていないと分かるように）。
+   * 戻す関数を返す。途中でボタンの文言がほかの理由で変わったときは、その文言を残す。
+   */
+  function busy(b, text) {
+    const label = b.textContent, t0 = Date.now();
+    let note = '';
+    b.disabled = true; b.textContent = text;
+    const paint = () => {
+      const s = Math.floor((Date.now() - t0) / 1000);
+      if (b.textContent.startsWith(text)) b.textContent = text + (s >= 3 ? `（${s}秒）` : '') + (note ? ' ' + note : '');
+    };
+    const timer = setInterval(paint, 1000);
+    const done = (keepDisabled) => {
+      clearInterval(timer);
+      if (b.textContent.startsWith(text)) b.textContent = label;
+      b.disabled = !!keepDisabled;
+    };
+    done.setNote = (s) => { note = s || ''; paint(); }; // 進み具合などの補足（例：2026年11月をコピー中（1/2））
+    return done;
+  }
+
   // ---------- ログイン ----------
   async function showLogin(msg) {
     setTok(''); show('login'); $('loginMsg').textContent = msg || '';
@@ -380,14 +425,14 @@
     const uid = $('lname').value, pin = $('lpin').value.trim();
     if (!uid) return ($('loginMsg').textContent = '氏名を選んでください。');
     if (!/^[0-9０-９]{4}$/.test(pin)) return ($('loginMsg').textContent = 'PINは4桁の数字です。');
-    $('loginBtn').disabled = true; $('loginMsg').textContent = '';
+    const done = busy($('loginBtn'), 'ログイン中…'); $('loginMsg').textContent = '';
     try {
       const r = await call('apiLogin', 'admin', uid, pin);
       if (!r.ok) { $('loginMsg').textContent = r.message; $('lpin').value = ''; return; }
       setTok(r.token); $('lpin').value = ''; $('loginMsg').textContent = 'ログインしました。読み込み中…（少しかかることがあります）';
       await start();
     } catch (e) { $('loginMsg').textContent = errText(e); }
-    finally { $('loginBtn').disabled = false; }
+    finally { done(); }
   }
 
   /** 読み込めなかったときの画面（やり直しボタン付き） */
@@ -436,7 +481,7 @@
   let daySeq = 0;
   async function loadDay() {
     const seq = ++daySeq;
-    $('dayBody').innerHTML = '<span class="muted">読み込み中…</span>';
+    $('dayBody').innerHTML = waitingHtml();
     try {
       const d = await api('apiAdminDay', $('dayDate').value);
       if (seq !== daySeq) return; // もっと新しい表示の依頼が出ている
@@ -471,7 +516,7 @@
     const seq = ++monSeq;
     const gen = monWriteGen;
     month = null; // 読み込み中は前の月の表を押せないようにする
-    $('monTable').innerHTML = '<tr><td class="muted" style="padding:20px">読み込み中…</td></tr>';
+    $('monTable').innerHTML = `<tr><td style="padding:20px">${waitingHtml()}</td></tr>`;
     monPending = {}; monFlash = {};
     try {
       const m = await api('apiAdminMonth', $('monYm').value);
@@ -540,8 +585,19 @@
     downloadXlsx($('rangeXlsx'), 'apiAdminExportRange', f, t);
   });
   async function downloadXlsx(b, fn, ...args) {
-    b.disabled = true; const label = b.textContent; b.textContent = '作成中…（しばらくかかります）';
+    const done = busy(b, '作成中…');
+    // 書き出しは1回の呼び出しで時間がかかるので、サーバーが書いている進み具合を3秒ごとに読んで、ボタンに出す
+    const id = randomHex();
+    let polling = false, finished = false;
+    const poll = setInterval(async () => {
+      if (polling || finished) return;
+      polling = true;
+      try { const p = await post('apiAdminExportProgress', [tok(), id], 10000); if (p && p.text && !finished) done.setNote(p.text); }
+      catch (e) { /* 読めなくても書き出しには関係ないので無視 */ }
+      finally { polling = false; }
+    }, 3000);
     try {
+      nextProgressId = id;
       const res = await api(fn, ...args);
       const bin = atob(res.base64); const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -550,7 +606,7 @@
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
     } catch (e) { toast(errText(e)); }
-    finally { b.disabled = false; b.textContent = label; }
+    finally { finished = true; clearInterval(poll); done(); }
   }
 
   // ---------- 利用者一覧 ----------
@@ -582,7 +638,7 @@
       const why = cur.active && !$('uActive').checked ? '無効にする' : '管理者にする';
       if (!confirm(`「${cur.name}」を${why}と、本人は注文を変更できなくなるため、明日以降の注文（今日の締切前なら今日の分も）を取り消します。よろしいですか？`)) return;
     }
-    $('uMsg').textContent = ''; $('uSave').disabled = true;
+    $('uMsg').textContent = ''; const done = busy($('uSave'), editingId ? '保存中…' : '追加中…');
     try {
       const r = await api('apiAdminSaveUser', { id: editingId, name: $('uName').value, pin: $('uPin').value, role: $('uRole').value, active: $('uActive').checked });
       init.users = r.users;
@@ -593,7 +649,7 @@
       toast((editingId ? '更新しました。' : '追加しました。') + (r.canceled ? `今後の注文 ${r.canceled} 件を取り消しました。` : ''));
       resetUserForm(); renderUsers();
     } catch (e) { $('uMsg').textContent = errText(e); }
-    finally { $('uSave').disabled = false; }
+    finally { done(); }
   });
   $('uTable').addEventListener('click', async e => {
     const b = e.target.closest('button'); if (!b) return;
@@ -605,16 +661,17 @@
       $('uCancel').classList.remove('hidden'); $('uMsg').textContent = '';
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else if (b.dataset.act === 'unlock') {
-      try { init.users = await api('apiAdminUnlock', u.id); renderUsers(); toast('ロックを解除しました。'); } catch (err) { toast(errText(err)); }
+      const done = busy(b, '解除中…');
+      try { init.users = await api('apiAdminUnlock', u.id); renderUsers(); toast('ロックを解除しました。'); } catch (err) { toast(errText(err)); } finally { done(); }
     } else if (b.dataset.act === 'del') {
       if (!confirm(`「${u.name}」を削除しますか？\nこの人の注文記録もすべて消えます。元に戻せません。\n\n使わなくなっただけなら「編集」で「有効」を外す（無効化）のがおすすめです。`)) return;
-      b.disabled = true;
+      const done = busy(b, '削除中…');
       try {
         const r = await api('apiAdminDeleteUser', u.id);
         init.users = Array.isArray(r) ? r : r.users; // 古いサーバーは一覧だけを返す
         if (r.selfLoggedOut) { alert('ご自分を削除したため、ログアウトしました。'); return showLogin(''); }
         renderUsers(); toast('削除しました。');
-      } catch (err) { toast(errText(err)); b.disabled = false; }
+      } catch (err) { toast(errText(err)); } finally { done(); }
     }
   });
 
@@ -640,9 +697,10 @@
   });
   $('csvCommit').addEventListener('click', async () => {
     if (!confirm('この内容で登録しますか？同じ氏名の人はPINと役割が上書きされます。')) return;
-    $('csvCommit').disabled = true;
+    const done = busy($('csvCommit'), '登録中…');
     try {
       const r = await api('apiAdminCsvCommit', csvText);
+      done(true); // 登録が済んだら、同じ内容をもう一度押せないようにする
       init.users = r.users; renderUsers();
       $('csvPreview').innerHTML = ''; $('csvFile').value = ''; csvText = '';
       if (r.selfLoggedOut) {
@@ -650,7 +708,7 @@
         return showLogin('新しい PIN でログインしてください。');
       }
       toast(`新規 ${r.added} 件・上書き ${r.updated} 件を登録しました。`);
-    } catch (e) { $('csvMsg').textContent = errText(e); $('csvCommit').disabled = false; }
+    } catch (e) { $('csvMsg').textContent = errText(e); done(); }
   });
 
   // ---------- 休業日 ----------
@@ -676,7 +734,7 @@
   }
   $('cCancel').addEventListener('click', resetClosureForm);
   $('cAdd').addEventListener('click', async () => {
-    $('cMsg').textContent = ''; $('cAdd').disabled = true;
+    $('cMsg').textContent = ''; const done = busy($('cAdd'), editingClosure ? '保存中…' : '追加中…');
     try {
       const r = await api('apiAdminSaveClosure', { id: editingClosure, start: $('cStart').value, end: $('cEnd').value, type: $('cType').value, memo: $('cMemo').value });
       init.closures = r.closures; renderClosures(); toast(editingClosure ? '変更しました。' : '登録しました。');
@@ -684,7 +742,7 @@
       if (r.overlap && r.overlap.length) alert(`ほかの指定と期間が重なっています：\n${r.overlap.join('\n')}\n\n重なった日は、一覧の上にある指定ではなく「あとから登録した指定」が優先されます。意図と違う場合は、どちらかの期間を直してください。`);
       resetClosureForm();
     } catch (e) { $('cMsg').textContent = errText(e); }
-    finally { $('cAdd').disabled = false; }
+    finally { done(); }
   });
   $('cTable').addEventListener('click', async e => {
     const b = e.target.closest('button'); if (!b) return;
@@ -698,15 +756,15 @@
       return;
     }
     if (!confirm('この指定を削除しますか？')) return;
-    b.disabled = true;
+    const done = busy(b, '削除中…');
     try { const r = await api('apiAdminDeleteClosure', b.dataset.id); init.closures = r.closures; if (editingClosure === b.dataset.id) resetClosureForm(); renderClosures(); toast('削除しました。'); }
-    catch (err) { toast(errText(err)); b.disabled = false; }
+    catch (err) { toast(errText(err)); } finally { done(); }
   });
   $('hRefresh').addEventListener('click', async () => {
-    $('hRefresh').disabled = true;
+    const done = busy($('hRefresh'), '取り込み中…');
     try { const r = await api('apiAdminRefreshHolidays'); init.holidays = r.holidays; renderHolidays(); toast(`祝日を ${r.count} 件取り込みました。`); }
     catch (e) { toast(errText(e)); }
-    finally { $('hRefresh').disabled = false; }
+    finally { done(); }
   });
 
   // ---------- 操作マニュアル ----------
@@ -714,6 +772,7 @@
   let manualLoaded = false;
   async function loadManual() {
     if (manualLoaded) return;
+    $('manualBody').innerHTML = waitingHtml();
     try {
       const html = await api('apiAdminManual');
       $('manualBody').outerHTML = html; manualLoaded = true;
@@ -738,6 +797,15 @@
   // 最初の読み込みは、Google 側の起動待ちで10秒以上かかることがある。止まっているのか待っているのか分かるよう、
   // 待った秒数を出し、長くかかったら案内を足す（20秒ごとに最大3回送り直し、だめならやり直しのボタンを出す）
   function waitStart() { const box = $('loading'); box.dataset.since = Date.now(); box.textContent = '読み込み中…'; }
+  /** 画面の一部を読み込むときの「読み込み中…」（待った秒数を出す） */
+  function waitingHtml() { return `<span class="muted" data-since="${Date.now()}">読み込み中…</span>`; }
+  setInterval(() => {
+    document.querySelectorAll('[data-since]').forEach(el => {
+      if (el.id === 'loading') return;
+      const s = Math.floor((Date.now() - el.dataset.since) / 1000);
+      if (s >= 3) el.textContent = `読み込み中…（${s}秒）` + (s >= 20 ? ' 返事が遅れているため、自動で送り直しています。' : '');
+    });
+  }, 1000);
   setInterval(() => {
     const box = $('loading');
     if (!box.dataset.since || box.classList.contains('hidden')) return;

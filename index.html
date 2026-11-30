@@ -249,14 +249,14 @@
     const uid = $('name').value, pin = $('pin').value.trim();
     if (!uid) return ($('loginMsg').textContent = '氏名を選んでください。');
     if (!/^\d{4}$/.test(pin)) return ($('loginMsg').textContent = 'PINは4桁の数字です。');
-    $('loginBtn').disabled = true; $('loginMsg').textContent = '';
+    $('loginBtn').disabled = true; $('loginBtn').textContent = 'ログイン中…'; $('loginMsg').textContent = '';
     try {
       const res = await call('apiLogin', 'user', uid, pin);
       if (!res.ok) { $('loginMsg').textContent = res.message; $('pin').value = ''; return; }
       setToken(res.token); $('pin').value = ''; $('loginMsg').textContent = 'ログインしました。読み込み中…（少しかかることがあります）';
       await load();
     } catch (e) { $('loginMsg').textContent = errText(e); }
-    finally { $('loginBtn').disabled = false; }
+    finally { $('loginBtn').disabled = false; $('loginBtn').textContent = 'ログイン'; }
   }
 
   async function logout() {
