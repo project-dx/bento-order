@@ -303,10 +303,11 @@
     if (ONCE_FNS.includes(fn)) return { ms: 60000, tries: 3, once: true };
     if (fn === 'apiAdminManual' || fn === 'apiAdminRefreshHolidays') return { ms: 60000, tries: 2 };
     // Excel の書き出し：何度送っても同じ（ない月シートを作るのはロックの中で、2回目は作られたものを使う）。
-    // 止まったときに6分待たないよう、月数に合わせた時間で見切って送り直す（90秒＋1か月8秒。最大6分）
-    if (fn === 'apiAdminExportMonth') return { ms: 90000, tries: 3 };
-    if (fn === 'apiAdminExportRange') return { ms: Math.min(360000, 90000 + 8000 * monthsBetween(args[1], args[2])), tries: 3 };
-    if (fn === 'apiAdminExportAll') return { ms: 240000, tries: 2 };
+    // 止まったときに長く待たないよう、月数に合わせた時間で見切って送り直す。
+    // 2026-11-30 に測ると、1か月 5.8秒・2か月 10.1秒（準備に約4秒＋1か月約2.5秒）。その数倍の余裕をみて「45秒＋1か月5秒」（最大6分）
+    if (fn === 'apiAdminExportMonth') return { ms: 45000, tries: 3 };
+    if (fn === 'apiAdminExportRange') return { ms: Math.min(360000, 45000 + 5000 * monthsBetween(args[1], args[2])), tries: 3 };
+    if (fn === 'apiAdminExportAll') return { ms: 180000, tries: 2 }; // 月数が画面ではわからないため、5年分ほどでも足りる長さ
     return { ms: 45000, tries: 1 };
   }
   let clockOffset = null; // サーバーの時計 − この端末の時計（ミリ秒）
