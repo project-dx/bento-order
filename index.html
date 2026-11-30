@@ -160,11 +160,16 @@
   // 通信の待ち時間の上限。スマホのアプリを裏に回したときなどに、通信が終わらないまま止まることがある
   // （2026-11-30 に「取消中…」のまま動かなくなった）。サーバーの順番待ち（最長30秒）より長くしておく
   const CALL_TIMEOUT_MS = 45000;
+  let clockOffset = null; // サーバーの時計 − この端末の時計（ミリ秒）
   function call(fn, ...args) {
     if (window.BENTO_API) {
       const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
       const timer = ctrl && setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
-      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify({ fn, args }), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
+      // 諦める5秒前の時刻（サーバーの時計）を一緒に送る。それを過ぎて届いた送信は、サーバーが書き込まずに捨てる
+      // （遅れて届いた古い送信が、そのあとの操作を上書きしないように）。時計のずれがわかるまでは送らない
+      const body = { fn, args };
+      if (clockOffset !== null) body.deadline = Date.now() + clockOffset + CALL_TIMEOUT_MS - 5000;
+      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify(body), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
         .then(r => r.text())
         .catch(e => { throw ctrl && ctrl.signal.aborted ? new Error('timed out') : e; })
         .finally(() => clearTimeout(timer))
@@ -177,6 +182,7 @@
               ? 'サーバーの設定が古いようです。管理者に連絡してください。'
               : 'サーバーが混み合っているか、時間がかかりすぎました。少し待ってから、もう一度お試しください。');
           }
+          if (typeof res.now === 'number') clockOffset = res.now - Date.now(); // サーバーの時計との差
           if (!res.ok) throw new Error(res.error);
           return res.data;
         });
@@ -346,12 +352,28 @@
       toast(errText(e));
       if (/まで|変更できません/.test(errText(e))) d.editable = false;
       // やり直しても届かなかったとき：保存できていたかもしれないので、読み直して本当の状態を出す
-      if (isNetError(e)) { d.pending = false; setTimeout(load, 1500); }
+      if (isNetError(e)) { d.pending = false; setTimeout(() => checkSaved(d.date, next), 1500); }
     } finally {
       d.pending = false; inflight--; writeGen++;
       if (inflight === 0 && reloadAfterWrites) { reloadAfterWrites = false; if (getToken()) load(); }
       render();
     }
+  }
+
+  /**
+   * 通信に失敗したあと、読み直してサーバーの状態を確かめ、保存できていたかを知らせる。
+   * （「通信できませんでした」だけだと、保存できていたのにもう一度押して元に戻してしまう）
+   */
+  async function checkSaved(date, value) {
+    const before = lastLoaded;
+    await load();
+    if (lastLoaded === before || !state) return; // 読み直せなかった・後回しになった
+    const d = state.months.flatMap(m => m.days).find(x => x.date === date);
+    if (!d || d.pending) return;
+    const [, mm, dd] = date.split('-').map(Number);
+    const label = `${mm}月${dd}日（${WD[d.wd]}）`;
+    if (d.ordered === value) toast(value ? `確認しました：${label} の注文は確定しています` : `確認しました：${label} の注文は取り消されています`, value ? 'ok' : 'cancel');
+    else toast(`${label} は保存されていません。もう一度タップしてください。`);
   }
 
   function isNetError(e) { return /通信できません|混み合って|時間がかかり/.test(errText(e)); }

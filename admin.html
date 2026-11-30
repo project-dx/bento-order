@@ -290,11 +290,17 @@
   // 通信の待ち時間の上限（通信が終わらないまま止まるのを防ぐ）。ふつうはサーバーの順番待ち（最長30秒）より長く、
   // Excel の書き出しや CSV の登録など時間のかかる処理は、Apps Script の実行の上限（6分）より長くする
   const SLOW_FNS = ['apiAdminExportMonth', 'apiAdminExportRange', 'apiAdminExportAll', 'apiAdminCsvCommit', 'apiAdminSaveUser', 'apiAdminDeleteUser', 'apiAdminSaveClosure', 'apiAdminDeleteClosure', 'apiAdminRefreshHolidays', 'apiAdminManual'];
+  let clockOffset = null; // サーバーの時計 − この端末の時計（ミリ秒）
   function call(fn, ...args) {
     if (window.BENTO_API) {
       const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-      const timer = ctrl && setTimeout(() => ctrl.abort(), SLOW_FNS.includes(fn) ? 380000 : 45000);
-      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify({ fn, args }), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
+      const tmo = SLOW_FNS.includes(fn) ? 380000 : 45000;
+      const timer = ctrl && setTimeout(() => ctrl.abort(), tmo);
+      // 諦める5秒前の時刻（サーバーの時計）を一緒に送る。それを過ぎて届いた送信は、サーバーが書き込まずに捨てる
+      // （遅れて届いた古い送信が、そのあとの操作を上書きしないように）。時計のずれがわかるまでは送らない
+      const body = { fn, args };
+      if (clockOffset !== null) body.deadline = Date.now() + clockOffset + tmo - 5000;
+      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify(body), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
         .then(r => r.text())
         .catch(e => { throw ctrl && ctrl.signal.aborted ? new Error('timed out') : e; })
         .finally(() => clearTimeout(timer))
@@ -307,6 +313,7 @@
               ? 'サーバーの設定が古いようです。管理者に連絡してください。'
               : 'サーバーが混み合っているか、時間がかかりすぎました。少し待ってから、もう一度お試しください。');
           }
+          if (typeof res.now === 'number') clockOffset = res.now - Date.now(); // サーバーの時計との差
           if (!res.ok) throw new Error(res.error);
           return res.data;
         });
@@ -658,6 +665,7 @@
     try {
       const r = await api('apiAdminSaveClosure', { id: editingClosure, start: $('cStart').value, end: $('cEnd').value, type: $('cType').value, memo: $('cMemo').value });
       init.closures = r.closures; renderClosures(); toast(editingClosure ? '変更しました。' : '登録しました。');
+      if (r.leftover) alert(`休みにした期間に、すでに入っている注文が ${r.leftover} 件あります。\n注文は自動では取り消されず、数に入ったままです。\n「注文管理表」で確認し、不要なら取り消してください。`);
       if (r.overlap && r.overlap.length) alert(`ほかの指定と期間が重なっています：\n${r.overlap.join('\n')}\n\n重なった日は、一覧の上にある指定ではなく「あとから登録した指定」が優先されます。意図と違う場合は、どちらかの期間を直してください。`);
       resetClosureForm();
     } catch (e) { $('cMsg').textContent = errText(e); }
