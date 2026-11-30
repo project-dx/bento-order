@@ -415,8 +415,9 @@
     } catch (e) { if (seq === daySeq) $('dayBody').innerHTML = `<span class="msg">${esc(errText(e))}</span>`; }
   }
   $('dayDate').addEventListener('change', loadDay);
-  $('dayPrev').addEventListener('click', () => { $('dayDate').value = addDays($('dayDate').value, -1); loadDay(); });
-  $('dayNext').addEventListener('click', () => { $('dayDate').value = addDays($('dayDate').value, 1); loadDay(); });
+  // 日付の欄が空のときは今日を基準にする（空のまま計算するとエラーで止まるため）
+  $('dayPrev').addEventListener('click', () => { $('dayDate').value = addDays($('dayDate').value || jstToday(), -1); loadDay(); });
+  $('dayNext').addEventListener('click', () => { $('dayDate').value = addDays($('dayDate').value || jstToday(), 1); loadDay(); });
   $('dayToday').addEventListener('click', () => { $('dayDate').value = jstToday(); loadDay(); });
   $('dayPrint').addEventListener('click', () => window.print());
   $('dayCopy').addEventListener('click', async () => {
@@ -429,14 +430,20 @@
 
   // ---------- 注文管理表 ----------
   let monSeq = 0;
+  // 送信中のマスの数と、保存が終わった回数。読み込みと保存が重なると、保存前の古い表で上書きしてしまうため、
+  // 読み込み中に保存があったときは、保存が終わってから読み直す
+  let monInflight = 0, monWriteGen = 0, monReload = false;
   async function loadMonth() {
     const seq = ++monSeq;
+    const gen = monWriteGen;
     month = null; // 読み込み中は前の月の表を押せないようにする
     $('monTable').innerHTML = '<tr><td class="muted" style="padding:20px">読み込み中…</td></tr>';
     monPending = {}; monFlash = {};
     try {
       const m = await api('apiAdminMonth', $('monYm').value);
       if (seq !== monSeq) return; // もっと新しい表示の依頼が出ている
+      if (monInflight > 0) { monReload = true; return; }
+      if (gen !== monWriteGen) return loadMonth();
       month = m; renderMonth();
     } catch (e) { if (seq === monSeq) $('monTable').innerHTML = `<tr><td class="msg" style="padding:20px">${esc(errText(e))}</td></tr>`; }
   }
@@ -472,7 +479,7 @@
     if (monPending[key]) return;
     const mon = month, r = mon.rows[ri], d = mon.days[di];
     const next = !r.orders[di];
-    r.orders[di] = next; monPending[key] = true; renderMonth();
+    r.orders[di] = next; monPending[key] = true; monInflight++; renderMonth();
     try {
       await api('apiAdminSetOrder', r.id, d.date, next);
       const label = `${r.name}　${mon.m}月${di + 1}日（${WD[d.wd]}）`;
@@ -482,12 +489,13 @@
       r.orders[di] = !next; toast(errText(err));
       if (/通信できません|混み合って|時間がかかり/.test(errText(err))) setTimeout(loadMonth, 1500); // 保存できていたかもしれないので読み直す
     }
-    delete monPending[key];
-    if (month === mon) renderMonth();
+    monInflight--; monWriteGen++;
+    if (month === mon) { delete monPending[key]; renderMonth(); }
+    if (monInflight === 0 && monReload) { monReload = false; if (tok()) loadMonth(); }
   });
   $('monYm').addEventListener('change', loadMonth);
-  $('monPrev').addEventListener('click', () => { $('monYm').value = addMonths($('monYm').value, -1); loadMonth(); });
-  $('monNext').addEventListener('click', () => { $('monYm').value = addMonths($('monYm').value, 1); loadMonth(); });
+  $('monPrev').addEventListener('click', () => { $('monYm').value = addMonths($('monYm').value || jstToday().slice(0, 7), -1); loadMonth(); });
+  $('monNext').addEventListener('click', () => { $('monYm').value = addMonths($('monYm').value || jstToday().slice(0, 7), 1); loadMonth(); });
   $('monXlsx').addEventListener('click', () => { if ($('monYm').value) downloadXlsx($('monXlsx'), 'apiAdminExportMonth', $('monYm').value); });
   $('allXlsx').addEventListener('click', () => downloadXlsx($('allXlsx'), 'apiAdminExportAll'));
   $('rangeXlsx').addEventListener('click', () => {
@@ -566,7 +574,12 @@
     } else if (b.dataset.act === 'del') {
       if (!confirm(`「${u.name}」を削除しますか？\nこの人の注文記録もすべて消えます。元に戻せません。\n\n使わなくなっただけなら「編集」で「有効」を外す（無効化）のがおすすめです。`)) return;
       b.disabled = true;
-      try { init.users = await api('apiAdminDeleteUser', u.id); renderUsers(); toast('削除しました。'); } catch (err) { toast(errText(err)); b.disabled = false; }
+      try {
+        const r = await api('apiAdminDeleteUser', u.id);
+        init.users = Array.isArray(r) ? r : r.users; // 古いサーバーは一覧だけを返す
+        if (r.selfLoggedOut) { alert('ご自分を削除したため、ログアウトしました。'); return showLogin(''); }
+        renderUsers(); toast('削除しました。');
+      } catch (err) { toast(errText(err)); b.disabled = false; }
     }
   });
 
@@ -596,8 +609,12 @@
     try {
       const r = await api('apiAdminCsvCommit', csvText);
       init.users = r.users; renderUsers();
-      toast(`新規 ${r.added} 件・上書き ${r.updated} 件を登録しました。`);
       $('csvPreview').innerHTML = ''; $('csvFile').value = ''; csvText = '';
+      if (r.selfLoggedOut) {
+        alert(`新規 ${r.added} 件・上書き ${r.updated} 件を登録しました。\nご自分の PIN などが変わったため、ログインし直してください。`);
+        return showLogin('新しい PIN でログインしてください。');
+      }
+      toast(`新規 ${r.added} 件・上書き ${r.updated} 件を登録しました。`);
     } catch (e) { $('csvMsg').textContent = errText(e); $('csvCommit').disabled = false; }
   });
 
