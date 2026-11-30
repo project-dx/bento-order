@@ -290,39 +290,56 @@
   // 通信の待ち時間の上限（通信が終わらないまま止まるのを防ぐ）。ふつうはサーバーの順番待ち（最長30秒）より長く、
   // Excel の書き出しや CSV の登録など時間のかかる処理は、Apps Script の実行の上限（6分）より長くする
   const SLOW_FNS = ['apiAdminExportMonth', 'apiAdminExportRange', 'apiAdminExportAll', 'apiAdminCsvCommit', 'apiAdminSaveUser', 'apiAdminDeleteUser', 'apiAdminSaveClosure', 'apiAdminDeleteClosure', 'apiAdminRefreshHolidays', 'apiAdminManual'];
+  // Apps Script はときどき、返事をしないまま止まる（2026-11-30 に手元で試すと3回に1回ほど。ふだんは2秒ほどで返る）。
+  // 何度送っても結果が同じ処理（読み込み・注文のあり／なし・ログインなど）は、20秒で見切って自動で送り直す（最大3回）。
+  // 見切った古い送信があとで届いても、サーバーは期限切れとして書き込まない（deadline）
+  const TRY_MS = 20000, TRIES = 3;
+  const RETRY_FNS = ['apiGetLoginNames', 'apiLogin', 'apiLogout', 'apiGetMyCalendar', 'apiSetMyOrder',
+    'apiAdminInit', 'apiAdminDay', 'apiAdminMonth', 'apiAdminSetOrder', 'apiAdminUnlock', 'apiAdminCsvPreview'];
   let clockOffset = null; // サーバーの時計 − この端末の時計（ミリ秒）
   function call(fn, ...args) {
     if (window.BENTO_API) {
-      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-      const tmo = SLOW_FNS.includes(fn) ? 380000 : 45000;
-      const timer = ctrl && setTimeout(() => ctrl.abort(), tmo);
-      // 諦める5秒前の時刻（サーバーの時計）を一緒に送る。それを過ぎて届いた送信は、サーバーが書き込まずに捨てる
-      // （遅れて届いた古い送信が、そのあとの操作を上書きしないように）。時計のずれがわかるまでは送らない
-      const body = { fn, args };
-      if (clockOffset !== null) body.deadline = Date.now() + clockOffset + tmo - 5000;
-      return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify(body), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
-        .then(r => r.text())
-        .catch(e => { throw ctrl && ctrl.signal.aborted ? new Error('timed out') : e; })
-        .finally(() => clearTimeout(timer))
-        .then(text => {
-          // Google 側が混み合っているときなどは、データの代わりにエラーのページが返ってくる
-          let res;
-          try { res = JSON.parse(text); } catch (e) {
-            console.warn('サーバーの応答がデータではありません', fn, text.slice(0, 300));
-            throw new Error(/function not found|見つかりません/i.test(text)
-              ? 'サーバーの設定が古いようです。管理者に連絡してください。'
-              : 'サーバーが混み合っているか、時間がかかりすぎました。少し待ってから、もう一度お試しください。');
-          }
-          // サーバーの時計との差。返事を受け取り終えるまでの時間だけ小さく見積もるため、受け取りに時間のかかる
-          // 大きな返事（Excel の書き出しなど）では測らない（測ると、次の送信の期限が早すぎて捨てられることがある）
-          if (typeof res.now === 'number' && text.length < 50000) clockOffset = res.now - Date.now();
-          if (!res.ok) throw new Error(res.error);
-          return res.data;
-        });
+      const retry = RETRY_FNS.includes(fn);
+      const ms = retry ? TRY_MS : (SLOW_FNS.includes(fn) ? 380000 : 45000);
+      const attempt = (k) => post(fn, args, ms).catch(e => {
+        const m = String(e && e.message || e);
+        if (!retry || k >= TRIES || !/timed out|Failed to fetch|NetworkError|Load failed|混み合っているか|時間がかかりすぎたため/i.test(m)) throw e;
+        console.warn('返事がないため送り直します', fn, k + 1 + '回目');
+        return new Promise(ok => setTimeout(ok, 800)).then(() => attempt(k + 1));
+      });
+      return attempt(1);
     }
     return new Promise((resolve, reject) => {
       google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
     });
+  }
+  /** 1回だけ送る（ms ミリ秒で見切る） */
+  function post(fn, args, ms) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl && setTimeout(() => ctrl.abort(), ms);
+    // 見切る5秒前の時刻（サーバーの時計）を一緒に送る。それを過ぎて届いた送信は、サーバーが書き込まずに捨てる
+    // （遅れて届いた古い送信が、そのあとの操作を上書きしないように）。時計のずれがわかるまでは送らない
+    const body = { fn, args };
+    if (clockOffset !== null) body.deadline = Date.now() + clockOffset + ms - 5000;
+    return fetch(window.BENTO_API, { method: 'POST', body: JSON.stringify(body), credentials: 'omit', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
+      .then(r => r.text())
+      .catch(e => { throw ctrl && ctrl.signal.aborted ? new Error('timed out') : e; })
+      .finally(() => clearTimeout(timer))
+      .then(text => {
+        // Google 側が混み合っているときなどは、データの代わりにエラーのページが返ってくる
+        let res;
+        try { res = JSON.parse(text); } catch (e) {
+          console.warn('サーバーの応答がデータではありません', fn, text.slice(0, 300));
+          throw new Error(/function not found|見つかりません/i.test(text)
+            ? 'サーバーの設定が古いようです。管理者に連絡してください。'
+            : 'サーバーが混み合っているか、時間がかかりすぎました。少し待ってから、もう一度お試しください。');
+        }
+        // サーバーの時計との差。返事を受け取り終えるまでの時間だけ小さく見積もるため、受け取りに時間のかかる
+        // 大きな返事（Excel の書き出しなど）では測らない（測ると、次の送信の期限が早すぎて捨てられることがある）
+        if (typeof res.now === 'number' && text.length < 50000) clockOffset = res.now - Date.now();
+        if (!res.ok) throw new Error(res.error);
+        return res.data;
+      });
   }
   function tok() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
   function setTok(t) { try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) {} }
@@ -367,7 +384,7 @@
     try {
       const r = await call('apiLogin', 'admin', uid, pin);
       if (!r.ok) { $('loginMsg').textContent = r.message; $('lpin').value = ''; return; }
-      setTok(r.token); $('lpin').value = '';
+      setTok(r.token); $('lpin').value = ''; $('loginMsg').textContent = 'ログインしました。読み込み中…（少しかかることがあります）';
       await start();
     } catch (e) { $('loginMsg').textContent = errText(e); }
     finally { $('loginBtn').disabled = false; }
@@ -376,10 +393,11 @@
   /** 読み込めなかったときの画面（やり直しボタン付き） */
   function showStartError(msg) {
     const box = $('loading');
+    delete box.dataset.since;
     box.innerHTML = '';
     const p = document.createElement('div'); p.textContent = msg; p.style.marginBottom = '14px';
     const b = document.createElement('button'); b.className = 'primary'; b.textContent = 'もう一度読み込む';
-    b.addEventListener('click', () => { box.textContent = '読み込み中…'; start(); });
+    b.addEventListener('click', () => { waitStart(); start(); });
     box.append(p, b);
     show('loading');
   }
@@ -497,13 +515,8 @@
     const next = !r.orders[di];
     r.orders[di] = next; monPending[key] = true; monInflight++; renderMonth();
     try {
-      // 通信の失敗なら1回だけ自動でやり直す（保存はできたのに返事だけが届かないことがある。2回送っても結果は同じ）
-      try { await api('apiAdminSetOrder', r.id, d.date, next); }
-      catch (e1) {
-        if (!/通信できません|混み合って|時間がかかり/.test(errText(e1))) throw e1;
-        await new Promise(ok => setTimeout(ok, 1500));
-        await api('apiAdminSetOrder', r.id, d.date, next);
-      }
+      // 返事がないときの送り直しは call が行う（2回送っても結果は同じ）
+      await api('apiAdminSetOrder', r.id, d.date, next);
       const label = `${r.name}　${mon.m}月${di + 1}日（${WD[d.wd]}）`;
       toast(next ? `✓ ${label} の注文を確定しました` : `${label} の注文を取り消しました`, next ? 'ok' : 'cancel');
       monFlash[key] = true;
@@ -720,6 +733,20 @@
   $('lpin').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
   $('logoutBtn').addEventListener('click', async () => { const t = tok(); setTok(''); try { await call('apiLogout', t); } catch (e) {} showLogin(); });
 
+
+  // ---------- 読み込み中の表示 ----------
+  // 最初の読み込みは、Google 側の起動待ちで10秒以上かかることがある。止まっているのか待っているのか分かるよう、
+  // 待った秒数を出し、長くかかったら案内を足す（20秒ごとに最大3回送り直し、だめならやり直しのボタンを出す）
+  function waitStart() { const box = $('loading'); box.dataset.since = Date.now(); box.textContent = '読み込み中…'; }
+  setInterval(() => {
+    const box = $('loading');
+    if (!box.dataset.since || box.classList.contains('hidden')) return;
+    const s = Math.floor((Date.now() - box.dataset.since) / 1000);
+    if (s < 3) return;
+    box.textContent = `読み込み中…（${s}秒）` + (s >= 10 ? ' ─ サーバーの返事が遅れています。自動で送り直しているので、そのままお待ちください。1分ほどたっても進まないときは「もう一度読み込む」ボタンが出ます。' : '');
+  }, 1000);
+
+  waitStart();
   if (tok()) start(); else showLogin();
 </script>
 </body>
