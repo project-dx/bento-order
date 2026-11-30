@@ -182,7 +182,9 @@
               ? 'サーバーの設定が古いようです。管理者に連絡してください。'
               : 'サーバーが混み合っているか、時間がかかりすぎました。少し待ってから、もう一度お試しください。');
           }
-          if (typeof res.now === 'number') clockOffset = res.now - Date.now(); // サーバーの時計との差
+          // サーバーの時計との差。返事を受け取り終えるまでの時間だけ小さく見積もるため、受け取りに時間のかかる
+          // 大きな返事（Excel の書き出しなど）では測らない（測ると、次の送信の期限が早すぎて捨てられることがある）
+          if (typeof res.now === 'number' && text.length < 50000) clockOffset = res.now - Date.now();
           if (!res.ok) throw new Error(res.error);
           return res.data;
         });
