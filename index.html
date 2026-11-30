@@ -233,9 +233,19 @@
   }
 
   // ---------- カレンダー ----------
+  // 送信中のタップの数と、保存が終わった回数。
+  // 読み直しとタップの保存が同時に走ると、保存前の古い内容で画面を上書きしてしまう（確定したのに元に戻って見える）ため、
+  // 送信中は読み直しを後回しにし、読み込み中に保存が終わったときは読み直す。
+  let inflight = 0, writeGen = 0, reloadAfterWrites = false;
+
   async function load() {
+    if (inflight > 0) { reloadAfterWrites = true; return; }
+    const gen = writeGen;
     try {
-      state = await call('apiGetMyCalendar', getToken());
+      const res = await call('apiGetMyCalendar', getToken());
+      if (inflight > 0) { reloadAfterWrites = true; return; }
+      if (gen !== writeGen) return load();
+      state = res;
       lastLoaded = Date.now();
       show('main');
       render();
@@ -316,6 +326,7 @@
     if (!d.editable) return toast(d.today ? `当日分の変更は${dl()}までです。` : 'この日は変更できません。');
     const next = !d.ordered;
     d.ordered = next; d.pending = true; month.count += next ? 1 : -1;
+    inflight++;
     render();
     try {
       await call('apiSetMyOrder', getToken(), d.date, next);
@@ -329,7 +340,9 @@
       if (/まで|変更できません/.test(errText(e))) d.editable = false;
       if (/通信できません|混み合って|時間がかかり/.test(errText(e))) { d.pending = false; setTimeout(load, 1500); }
     } finally {
-      d.pending = false; render();
+      d.pending = false; inflight--; writeGen++;
+      if (inflight === 0 && reloadAfterWrites) { reloadAfterWrites = false; if (getToken()) load(); }
+      render();
     }
   }
 
