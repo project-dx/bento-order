@@ -463,6 +463,9 @@
     $('monYm').value = init.today.slice(0, 7);
     $('xlsxFrom').value = init.today.slice(0, 7);
     $('xlsxTo').value = addMonths(init.today.slice(0, 7), 1);
+    // ログインし直したとき（別の管理者のことも）に、前の編集中の内容が残らないようにする
+    resetUserForm(); resetClosureForm();
+    csvText = ''; $('csvFile').value = ''; $('csvPreview').innerHTML = ''; $('csvMsg').textContent = ''; $('csvCommit').disabled = true;
     renderUsers(); renderClosures(); renderHolidays();
     loadDay();
   }
@@ -671,6 +674,7 @@
         const r = await api('apiAdminDeleteUser', u.id);
         init.users = Array.isArray(r) ? r : r.users; // 古いサーバーは一覧だけを返す
         if (r.selfLoggedOut) { alert('ご自分を削除したため、ログアウトしました。'); return showLogin(''); }
+        if (editingId === u.id) resetUserForm(); // 編集中の人を消したら、編集をやめる
         renderUsers(); toast('削除しました。');
       } catch (err) { toast(errText(err)); } finally { done(); }
     }
