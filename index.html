@@ -248,7 +248,8 @@
   async function doLogin() {
     const uid = $('name').value, pin = $('pin').value.trim();
     if (!uid) return ($('loginMsg').textContent = '氏名を選んでください。');
-    if (!/^\d{4}$/.test(pin)) return ($('loginMsg').textContent = 'PINは4桁の数字です。');
+    // 全角の数字はサーバーが半角に直すので、ここでも受け付ける（管理画面と同じ）
+    if (!/^[0-9０-９]{4}$/.test(pin)) return ($('loginMsg').textContent = 'PINは4桁の数字です。');
     $('loginBtn').disabled = true; $('loginBtn').textContent = 'ログイン中…'; $('loginMsg').textContent = '';
     try {
       const res = await call('apiLogin', 'user', uid, pin);
