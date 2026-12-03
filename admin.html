@@ -539,12 +539,15 @@
     month = null; // 読み込み中は前の月の表を押せないようにする
     $('monTable').innerHTML = `<tr><td style="padding:20px">${waitingHtml()}</td></tr>`;
     monPending = {}; monFlash = {};
-    monSel = new Set(); renderSelInfo(); // 選んだマスは表を読み直すと外す（行の並びが変わることがあるため）
+    renderSelInfo(); // 読み込み中は「取り消す」を押せないようにする（選んだマスは覚えたまま）
     try {
       const m = await api('apiAdminMonth', $('monYm').value);
       if (seq !== monSeq) return; // もっと新しい表示の依頼が出ている
       if (monInflight > 0) { monReload = true; return; }
       if (gen !== monWriteGen) return loadMonth();
+      // 選んだマスは「人|日付」で覚えているので、同じ月を読み直したとき（取り消し・元に戻すのあとなど）はそのまま残す。
+      // 別の月に移ったときだけ外す
+      if (monSelYm !== m.ym) { monSel = new Set(); monSelYm = m.ym; }
       month = m; renderMonth(); renderSelInfo();
     } catch (e) { if (seq === monSeq) $('monTable').innerHTML = `<tr><td class="msg" style="padding:20px">${esc(errText(e))}</td></tr>`; }
   }
@@ -568,7 +571,7 @@
           if (monPending[key]) { c.push('pending', o ? 'to-on' : 'to-off'); text = o ? '注文中' : '取消中'; }
           else if (o) c.push('on');
           if (monFlash[key]) { c.push('done'); delete monFlash[key]; }
-          if (monSel.has(key)) c.push('sel');
+          if (monSel.has(r.id + '|' + days[di].date)) c.push('sel');
           return `<td class="${c.join(' ')}" data-r="${ri}" data-d="${di}" title="${esc(days[di].label)}">${text}</td>`;
         }).join('') +
         `<td><b>${r.orders.filter(Boolean).length}</b></td></tr>`;
@@ -664,9 +667,13 @@
   // 「まとめて注文を取り消す」を押すと選ぶモードになり、マスを押すたびに選ぶ／外す（離れたマスも選べる）。
   // 押したままなぞると続けて選べる（最初のマスが選ばれていなければ選び、選ばれていれば外す）。
   // 日付・氏名を押すと、その列・行をまとめて選ぶ（全部選ばれていれば外す）。選んだマスのうち注文ありだけを、確認してから取り消す。
-  let monSelecting = false, monSel = new Set(), monPaint = null; // monSel："行|日"、monPaint：なぞっている間の選ぶ(true)／外す(false)
+  // monSel：選んだマス（"利用者ID|日付"）。行の番号で覚えると、読み直して並びが変わったときに別の人のマスになるため。
+  // 取り消しや「元に戻す」のあとで表を読み直しても選んだままにする（戻したあとに、もう一度同じマスを取り消せるように）。
+  // monSelYm：選んだマスの月。monPaint：なぞっている間の選ぶ(true)／外す(false)
+  let monSelecting = false, monSel = new Set(), monSelYm = '', monPaint = null;
+  function selKey(ri, di) { return month.rows[ri].id + '|' + month.days[di].date; }
   function setSelecting(on) {
-    monSelecting = on; monSel = new Set();
+    monSelecting = on; monSel = new Set(); monSelYm = month ? month.ym : '';
     ['monClear', 'monSelEnd', 'monSelInfo'].forEach(id => $(id).classList.toggle('hidden', !on));
     $('monSelMode').classList.toggle('hidden', on);
     $('monTable').classList.toggle('selecting', on);
@@ -676,25 +683,27 @@
   function selected() {
     // 選んだマスのうち注文ありのもの（表の上から順）
     if (!month) return [];
-    return [...monSel].map(k => k.split('|').map(Number)).sort((a, b) => a[0] - b[0] || a[1] - b[1])
-      .filter(([ri, di]) => month.rows[ri] && month.rows[ri].orders[di]);
+    const out = [];
+    month.rows.forEach((r, ri) => r.orders.forEach((o, di) => { if (o && monSel.has(selKey(ri, di))) out.push([ri, di]); }));
+    return out;
   }
   function renderSelInfo() {
     if (!monSelecting) return;
     const n = monSel.size, k = selected().length;
+    if (!month) { $('monClear').disabled = true; return; } // 読み込み中
     $('monSelInfo').textContent = n ? `${n} マスを選んでいます（うち注文あり ${k} 件）` : '取り消したい注文のマスを押して選んでください（なぞると続けて選べます。日付・氏名で列・行をまとめて選べます）';
     $('monClear').disabled = monBulk || !k;
     $('monClear').textContent = k ? `選んだ ${k} 件の注文を取り消す` : '選んだ注文を取り消す';
   }
   function setSel(ri, di, on) {
-    const key = ri + '|' + di;
+    const key = selKey(ri, di);
     on ? monSel.add(key) : monSel.delete(key);
     const td = $('monTable').querySelector(`td.c[data-r="${ri}"][data-d="${di}"]`);
     if (td) td.classList.toggle('sel', on);
   }
   /** 行や列をまとめて選ぶ（全部選ばれていれば外す） */
   function toggleCells(cells) {
-    const on = !cells.every(([ri, di]) => monSel.has(ri + '|' + di));
+    const on = !cells.every(([ri, di]) => monSel.has(selKey(ri, di)));
     cells.forEach(([ri, di]) => setSel(ri, di, on));
     renderSelInfo();
   }
@@ -704,7 +713,7 @@
     if (td) {
       e.preventDefault();
       const ri = +td.dataset.r, di = +td.dataset.d;
-      monPaint = !monSel.has(ri + '|' + di);
+      monPaint = !monSel.has(selKey(ri, di));
       setSel(ri, di, monPaint); renderSelInfo();
     } else if (col) {
       e.preventDefault(); toggleCells(month.rows.map((_, ri) => [ri, +col.dataset.col]));
