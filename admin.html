@@ -176,7 +176,7 @@
             <input type="month" id="monYm">
             <button id="monNext" class="small">▶</button>
             <button id="monXlsx" class="small">この月をExcelで</button>
-            <span class="muted">マスをクリックすると注文あり／なしが切り替わります（締切・休みの日も変更できます）。</span>
+            <span class="muted">マスをクリックし、確認のメッセージで「OK」を押すと注文あり／なしが切り替わります（締切・休みの日も変更できます）。</span>
           </div>
           <div class="row" style="margin-bottom:12px">
             <span>Excelで書き出す期間（月ごとのタブ）：</span>
@@ -562,7 +562,9 @@
     if (monPending[key]) return;
     const mon = month, r = mon.rows[ri], d = mon.days[di];
     const next = !r.orders[di];
-    r.orders[di] = next; monPending[key] = true; monInflight++; renderMonth();
+    // 押し間違いで注文が変わらないよう、変える前に確かめる（休みの日は、そのことも添える）
+    const off = d.business ? '' : `\n\n※この日は${d.label ? `「${d.label}」で` : ''}お休みの日です。`;
+    if (!confirm(`${r.name}　${mon.m}月${di + 1}日（${WD[d.wd]}）\n「${next ? '注文なし' : '注文あり'}」→「${next ? '注文あり' : '注文なし'}」に変更しますか？${off}`)) return;    r.orders[di] = next; monPending[key] = true; monInflight++; renderMonth();
     try {
       // 返事がないときの送り直しは call が行う（2回送っても結果は同じ）
       await api('apiAdminSetOrder', r.id, d.date, next);
