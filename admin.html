@@ -68,7 +68,11 @@
   table.grid thead tr:nth-child(2) th { top: 27px; }
   table.grid .name { position: sticky; left: 0; z-index: 1; background: #fff; text-align: left; padding: 0 10px; min-width: 130px; white-space: nowrap; }
   table.grid thead .name { z-index: 3; background: #e2e6ea; }
-  table.grid td.c { cursor: pointer; }
+  table.grid td.c { cursor: pointer; user-select: none; }
+  /* 「まとめて注文を取り消す」で選んだマス。注文ありの緑は残し、青い枠と薄い青を重ねる */
+  table.grid td.c.sel { box-shadow: inset 0 0 0 2px #2563eb; background-image: linear-gradient(rgba(37, 99, 235, .18), rgba(37, 99, 235, .18)); }
+  table.grid th.pick, table.grid td.name.pick { cursor: pointer; }
+  table.grid th.pick:hover, table.grid td.name.pick:hover { text-decoration: underline; }
   table.grid td.c:hover { outline: 2px solid var(--primary); outline-offset: -2px; }
   /* 休みの日（種類ごとに色を分ける。利用者画面と同じ色） */
   table.grid .k-sun, table.grid .k-holiday { background: #ffe4e6; color: #be123c; }
@@ -182,7 +186,10 @@
             <button id="monUndo" class="small" disabled>↶ 元に戻す</button>
             <button id="monRedo" class="small" disabled>↷ やり直す</button>
             <span class="muted" id="monHist">この画面で行った変更を、新しい順に10回まで戻せます。</span>
-            <button id="monClear" class="small danger" style="margin-left:auto">この月の注文をすべて消す</button>
+            <span style="margin-left:auto" class="muted hidden" id="monSelInfo"></span>
+            <button id="monSelMode" class="small danger">まとめて注文を取り消す</button>
+            <button id="monClear" class="small primary hidden" disabled>選んだ注文を取り消す</button>
+            <button id="monSelEnd" class="small hidden">やめる</button>
           </div>
           <div class="row" style="margin-bottom:12px">
             <span>Excelで書き出す期間（月ごとのタブ）：</span>
@@ -474,6 +481,7 @@
     // ログインし直したとき（別の管理者のことも）に、前の編集中の内容が残らないようにする
     resetUserForm(); resetClosureForm();
     monHist = []; monHistPos = 0; renderHistory(); // 前の人の操作を「元に戻す」ことがないように
+    setSelecting(false);
     csvText = ''; $('csvFile').value = ''; $('csvPreview').innerHTML = ''; $('csvMsg').textContent = ''; $('csvCommit').disabled = true;
     renderUsers(); renderClosures(); renderHolidays();
     loadDay();
@@ -531,12 +539,13 @@
     month = null; // 読み込み中は前の月の表を押せないようにする
     $('monTable').innerHTML = `<tr><td style="padding:20px">${waitingHtml()}</td></tr>`;
     monPending = {}; monFlash = {};
+    monSel = new Set(); renderSelInfo(); // 選んだマスは表を読み直すと外す（行の並びが変わることがあるため）
     try {
       const m = await api('apiAdminMonth', $('monYm').value);
       if (seq !== monSeq) return; // もっと新しい表示の依頼が出ている
       if (monInflight > 0) { monReload = true; return; }
       if (gen !== monWriteGen) return loadMonth();
-      month = m; renderMonth();
+      month = m; renderMonth(); renderSelInfo();
     } catch (e) { if (seq === monSeq) $('monTable').innerHTML = `<tr><td class="msg" style="padding:20px">${esc(errText(e))}</td></tr>`; }
   }
   function wdClass(d) { return d.wd === 0 || (!d.business && d.label) ? 'sun' : d.wd === 6 ? 'sat' : ''; }
@@ -545,11 +554,13 @@
   let monPending = {}, monFlash = {};
   function renderMonth() {
     const days = month.days;
-    let h = '<thead><tr><th class="name">氏名</th>' + days.map((d, i) => `<th class="${wdClass(d)} ${kindClass(d)}" title="${esc(d.label)}">${i + 1}</th>`).join('') + '<th>計</th></tr>';
+    // 「まとめて注文を取り消す」で選んでいる間は、日付や氏名を押すとその列・行をまとめて選べる
+    const pick = monSelecting ? ' pick' : '';
+    let h = '<thead><tr><th class="name">氏名</th>' + days.map((d, i) => `<th class="${wdClass(d)} ${kindClass(d)}${pick}" data-col="${i}" title="${monSelecting ? 'この日の全員を選ぶ／外す' : esc(d.label)}">${i + 1}</th>`).join('') + '<th>計</th></tr>';
     h += '<tr><th class="name"></th>' + days.map(d => `<th class="${wdClass(d)} ${kindClass(d)}" title="${esc(d.label)}">${WD[d.wd]}</th>`).join('') + '<th></th></tr></thead><tbody>';
     month.rows.forEach((r, ri) => {
       const cls = r.id === KEN ? 'ken' : r.active ? '' : 'inactive';
-      h += `<tr class="${cls}"><td class="name">${esc(r.name)}${r.active ? '' : '（無効）'}</td>` +
+      h += `<tr class="${cls}"><td class="name${pick}" data-row="${ri}"${monSelecting ? ' title="この人の月の全部を選ぶ／外す"' : ''}>${esc(r.name)}${r.active ? '' : '（無効）'}</td>` +
         r.orders.map((o, di) => {
           const key = ri + '|' + di;
           const c = ['c', kindClass(days[di])];
@@ -557,6 +568,7 @@
           if (monPending[key]) { c.push('pending', o ? 'to-on' : 'to-off'); text = o ? '注文中' : '取消中'; }
           else if (o) c.push('on');
           if (monFlash[key]) { c.push('done'); delete monFlash[key]; }
+          if (monSel.has(key)) c.push('sel');
           return `<td class="${c.join(' ')}" data-r="${ri}" data-d="${di}" title="${esc(days[di].label)}">${text}</td>`;
         }).join('') +
         `<td><b>${r.orders.filter(Boolean).length}</b></td></tr>`;
@@ -566,6 +578,7 @@
     $('monTable').innerHTML = h;
   }
   $('monTable').addEventListener('click', async e => {
+    if (monSelecting) return; // 選んでいる間は、マスを押しても注文は変えない（下の mousedown で選ぶ）
     const td = e.target.closest('td.c'); if (!td || !month) return;
     const ri = +td.dataset.r, di = +td.dataset.d, key = ri + '|' + di;
     if (monPending[key]) return;
@@ -592,7 +605,7 @@
     if (monInflight === 0 && monReload) { monReload = false; if (tok()) loadMonth(); }
   });
 
-  // ---------- 元に戻す・やり直す・この月の注文をすべて消す ----------
+  // ---------- 元に戻す・やり直す ----------
   // 履歴はこの画面を開いている間だけ覚える（閉じる・再読み込みで消える）。古いものから消して10回分まで。
   // 1つの履歴は「どのマスを何から何に変えたか」の一覧。戻すときは逆向きに、やり直すときは同じ向きに送る。
   // サーバーは「今の値が変更前の値のマス」だけを変えるので、そのあとで本人などが変えたマスは上書きしない。
@@ -609,7 +622,7 @@
   function renderHistory() {
     const u = monHist[monHistPos - 1], r = monHist[monHistPos];
     $('monUndo').disabled = monBulk || !u; $('monRedo').disabled = monBulk || !r;
-    $('monClear').disabled = monBulk;
+    renderSelInfo();
     $('monUndo').title = u ? '元に戻す：' + u.label : '';
     $('monRedo').title = r ? 'やり直す：' + r.label : '';
     $('monHist').textContent = u ? `元に戻せる操作 ${monHistPos} 回（最新：${u.label}）`
@@ -646,18 +659,88 @@
   }
   $('monUndo').addEventListener('click', () => undoRedo(false));
   $('monRedo').addEventListener('click', () => undoRedo(true));
-  $('monClear').addEventListener('click', async () => {
-    if (monBulk || !month) return;
+
+  // ---------- まとめて注文を取り消す ----------
+  // 「まとめて注文を取り消す」を押すと選ぶモードになり、マスを押すたびに選ぶ／外す（離れたマスも選べる）。
+  // 押したままなぞると続けて選べる（最初のマスが選ばれていなければ選び、選ばれていれば外す）。
+  // 日付・氏名を押すと、その列・行をまとめて選ぶ（全部選ばれていれば外す）。選んだマスのうち注文ありだけを、確認してから取り消す。
+  let monSelecting = false, monSel = new Set(), monPaint = null; // monSel："行|日"、monPaint：なぞっている間の選ぶ(true)／外す(false)
+  function setSelecting(on) {
+    monSelecting = on; monSel = new Set();
+    ['monClear', 'monSelEnd', 'monSelInfo'].forEach(id => $(id).classList.toggle('hidden', !on));
+    $('monSelMode').classList.toggle('hidden', on);
+    $('monTable').classList.toggle('selecting', on);
+    if (month) renderMonth();
+    renderSelInfo();
+  }
+  function selected() {
+    // 選んだマスのうち注文ありのもの（表の上から順）
+    if (!month) return [];
+    return [...monSel].map(k => k.split('|').map(Number)).sort((a, b) => a[0] - b[0] || a[1] - b[1])
+      .filter(([ri, di]) => month.rows[ri] && month.rows[ri].orders[di]);
+  }
+  function renderSelInfo() {
+    if (!monSelecting) return;
+    const n = monSel.size, k = selected().length;
+    $('monSelInfo').textContent = n ? `${n} マスを選んでいます（うち注文あり ${k} 件）` : '取り消したい注文のマスを押して選んでください（なぞると続けて選べます。日付・氏名で列・行をまとめて選べます）';
+    $('monClear').disabled = monBulk || !k;
+    $('monClear').textContent = k ? `選んだ ${k} 件の注文を取り消す` : '選んだ注文を取り消す';
+  }
+  function setSel(ri, di, on) {
+    const key = ri + '|' + di;
+    on ? monSel.add(key) : monSel.delete(key);
+    const td = $('monTable').querySelector(`td.c[data-r="${ri}"][data-d="${di}"]`);
+    if (td) td.classList.toggle('sel', on);
+  }
+  /** 行や列をまとめて選ぶ（全部選ばれていれば外す） */
+  function toggleCells(cells) {
+    const on = !cells.every(([ri, di]) => monSel.has(ri + '|' + di));
+    cells.forEach(([ri, di]) => setSel(ri, di, on));
+    renderSelInfo();
+  }
+  $('monTable').addEventListener('mousedown', e => {
+    if (!monSelecting || !month || e.button !== 0) return;
+    const td = e.target.closest('td.c'), col = e.target.closest('th[data-col]'), row = e.target.closest('td.name[data-row]');
+    if (td) {
+      e.preventDefault();
+      const ri = +td.dataset.r, di = +td.dataset.d;
+      monPaint = !monSel.has(ri + '|' + di);
+      setSel(ri, di, monPaint); renderSelInfo();
+    } else if (col) {
+      e.preventDefault(); toggleCells(month.rows.map((_, ri) => [ri, +col.dataset.col]));
+    } else if (row) {
+      e.preventDefault(); toggleCells(month.days.map((_, di) => [+row.dataset.row, di]));
+    }
+  });
+  $('monTable').addEventListener('mouseover', e => {
+    if (monPaint === null || !monSelecting) return;
+    const td = e.target.closest('td.c'); if (!td) return;
+    setSel(+td.dataset.r, +td.dataset.d, monPaint); renderSelInfo();
+  });
+  document.addEventListener('mouseup', () => { monPaint = null; });
+  $('monSelMode').addEventListener('click', () => {
+    if (!month) return;
     if (monInflight > 0) return toast('変更を保存しています。終わってからもう一度押してください。');
-    const mon = month, changes = [];
-    mon.rows.forEach(r => r.orders.forEach((o, di) => { if (o) changes.push({ uid: r.id, date: mon.days[di].date, from: true, to: false }); }));
-    if (!changes.length) return toast(`${mon.y}年${mon.m}月には、消す注文がありません。`);
-    const people = mon.rows.filter(r => r.orders.some(Boolean)).length;
-    if (!confirm(`${mon.y}年${mon.m}月の注文 ${changes.length} 食（${people} 人分。検食を含む）を、すべて「注文なし」にします。\n\n本当によろしいですか？\n（間違えたときは「元に戻す」で戻せます。この画面を閉じると戻せなくなります）`)) return;
+    setSelecting(true);
+  });
+  $('monSelEnd').addEventListener('click', () => setSelecting(false));
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && monSelecting) setSelecting(false); });
+  $('monClear').addEventListener('click', async () => {
+    if (monBulk || !month || !monSelecting) return;
+    if (monInflight > 0) return toast('変更を保存しています。終わってからもう一度押してください。');
+    const mon = month, cells = selected();
+    if (!cells.length) return toast('選んだマスに、取り消す注文がありません。');
+    // 確認には、誰のどの日を取り消すかを人ごとに出す（多いときは先頭の8人まで）
+    const byRow = new Map();
+    cells.forEach(([ri, di]) => { if (!byRow.has(ri)) byRow.set(ri, []); byRow.get(ri).push(di + 1); });
+    const lines = [...byRow].map(([ri, ds]) => `・${mon.rows[ri].name}：${ds.join('・')}日`);
+    const list = lines.slice(0, 8).join('\n') + (lines.length > 8 ? `\n…ほか ${lines.length - 8} 人` : '');
+    if (!confirm(`選んだ ${cells.length} 件の注文（${mon.y}年${mon.m}月・${byRow.size} 人分）をまとめて取り消しますか？\n\n${list}\n\n（間違えたときは「元に戻す」で戻せます。この画面を閉じると戻せなくなります）`)) return;
+    const changes = cells.map(([ri, di]) => ({ uid: mon.rows[ri].id, date: mon.days[di].date, from: true, to: false }));
     try {
-      const r = await sendChanges($('monClear'), '消しています…', changes, mon.ym);
-      pushHistory(`${mon.y}年${mon.m}月の注文をすべて消す（${changes.length} 食）`, mon.ym, changes);
-      toast(`${mon.y}年${mon.m}月の注文 ${r.changed + r.already} 食を消しました。`, 'cancel');
+      const r = await sendChanges($('monClear'), '取り消しています…', changes, mon.ym);
+      pushHistory(`${mon.m}月の注文をまとめて取り消す（${byRow.size} 人・${cells.length} 件）`, mon.ym, changes);
+      toast(`選んだ注文 ${r.changed + r.already} 件をまとめて取り消しました。`, 'cancel');
     } catch (e) { toast(errText(e)); }
   });
 
