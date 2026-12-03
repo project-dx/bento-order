@@ -179,6 +179,12 @@
             <span class="muted">マスをクリックし、確認のメッセージで「OK」を押すと注文あり／なしが切り替わります（締切・休みの日も変更できます）。</span>
           </div>
           <div class="row" style="margin-bottom:12px">
+            <button id="monUndo" class="small" disabled>↶ 元に戻す</button>
+            <button id="monRedo" class="small" disabled>↷ やり直す</button>
+            <span class="muted" id="monHist">この画面で行った変更を、新しい順に10回まで戻せます。</span>
+            <button id="monClear" class="small danger" style="margin-left:auto">この月の注文をすべて消す</button>
+          </div>
+          <div class="row" style="margin-bottom:12px">
             <span>Excelで書き出す期間（月ごとのタブ）：</span>
             <input type="month" id="xlsxFrom">
             <span>〜</span>
@@ -302,6 +308,8 @@
     if (RETRY_FNS.includes(fn)) return { ms: 20000, tries: 3 };
     if (ONCE_FNS.includes(fn)) return { ms: 60000, tries: 3, once: true };
     if (fn === 'apiAdminManual' || fn === 'apiAdminRefreshHolidays') return { ms: 60000, tries: 2 };
+    // 注文のまとめての変更：月シートの作り直しで少し時間がかかる。何度送っても同じ結果（サーバーは変更前の値のマスだけを変える）
+    if (fn === 'apiAdminSetOrders') return { ms: 60000, tries: 3 };
     // Excel の書き出し：何度送っても同じ（ない月シートを作るのはロックの中で、2回目は作られたものを使う）。
     // 止まったときに長く待たないよう、月数に合わせた時間で見切って送り直す。
     // 2026-11-30 に測ると、1か月 5.8秒・2か月 10.1秒（準備に約4秒＋1か月約2.5秒）。その数倍の余裕をみて「45秒＋1か月5秒」（最大6分）
@@ -465,6 +473,7 @@
     $('xlsxTo').value = addMonths(init.today.slice(0, 7), 1);
     // ログインし直したとき（別の管理者のことも）に、前の編集中の内容が残らないようにする
     resetUserForm(); resetClosureForm();
+    monHist = []; monHistPos = 0; renderHistory(); // 前の人の操作を「元に戻す」ことがないように
     csvText = ''; $('csvFile').value = ''; $('csvPreview').innerHTML = ''; $('csvMsg').textContent = ''; $('csvCommit').disabled = true;
     renderUsers(); renderClosures(); renderHolidays();
     loadDay();
@@ -560,17 +569,20 @@
     const td = e.target.closest('td.c'); if (!td || !month) return;
     const ri = +td.dataset.r, di = +td.dataset.d, key = ri + '|' + di;
     if (monPending[key]) return;
+    if (monBulk) return toast('まとめての変更を保存しています。終わってからもう一度押してください。');
     const mon = month, r = mon.rows[ri], d = mon.days[di];
     const next = !r.orders[di];
     // 押し間違いで注文が変わらないよう、変える前に確かめる（休みの日は、そのことも添える）
     const off = d.business ? '' : `\n\n※この日は${d.label ? `「${d.label}」で` : ''}お休みの日です。`;
-    if (!confirm(`${r.name}　${mon.m}月${di + 1}日（${WD[d.wd]}）\n「${next ? '注文なし' : '注文あり'}」→「${next ? '注文あり' : '注文なし'}」に変更しますか？${off}`)) return;    r.orders[di] = next; monPending[key] = true; monInflight++; renderMonth();
+    if (!confirm(`${r.name}　${mon.m}月${di + 1}日（${WD[d.wd]}）\n「${next ? '注文なし' : '注文あり'}」→「${next ? '注文あり' : '注文なし'}」に変更しますか？${off}`)) return;
+    r.orders[di] = next; monPending[key] = true; monInflight++; renderMonth();
     try {
       // 返事がないときの送り直しは call が行う（2回送っても結果は同じ）
       await api('apiAdminSetOrder', r.id, d.date, next);
       const label = `${r.name}　${mon.m}月${di + 1}日（${WD[d.wd]}）`;
       toast(next ? `✓ ${label} の注文を確定しました` : `${label} の注文を取り消しました`, next ? 'ok' : 'cancel');
       monFlash[key] = true;
+      pushHistory(`${label}を「${next ? '注文あり' : '注文なし'}」に変更`, mon.ym, [{ uid: r.id, date: d.date, from: !next, to: next }]);
     } catch (err) {
       r.orders[di] = !next; toast(errText(err));
       if (/通信できません|混み合って|時間がかかり/.test(errText(err))) setTimeout(loadMonth, 1500); // 保存できていたかもしれないので読み直す
@@ -579,6 +591,76 @@
     if (month === mon) { delete monPending[key]; renderMonth(); }
     if (monInflight === 0 && monReload) { monReload = false; if (tok()) loadMonth(); }
   });
+
+  // ---------- 元に戻す・やり直す・この月の注文をすべて消す ----------
+  // 履歴はこの画面を開いている間だけ覚える（閉じる・再読み込みで消える）。古いものから消して10回分まで。
+  // 1つの履歴は「どのマスを何から何に変えたか」の一覧。戻すときは逆向きに、やり直すときは同じ向きに送る。
+  // サーバーは「今の値が変更前の値のマス」だけを変えるので、そのあとで本人などが変えたマスは上書きしない。
+  const HIST_MAX = 10;
+  let monHist = [], monHistPos = 0; // monHist[0..monHistPos-1] が戻せる操作、monHistPos 以降がやり直せる操作
+  let monBulk = false;              // まとめての変更を送っている間は true（マスやボタンを押せないようにする）
+  function pushHistory(label, ym, changes) {
+    monHist = monHist.slice(0, monHistPos); // 戻したあとに新しく変えたら、やり直しの分は捨てる
+    monHist.push({ label, ym, changes });
+    if (monHist.length > HIST_MAX) monHist.shift();
+    monHistPos = monHist.length;
+    renderHistory();
+  }
+  function renderHistory() {
+    const u = monHist[monHistPos - 1], r = monHist[monHistPos];
+    $('monUndo').disabled = monBulk || !u; $('monRedo').disabled = monBulk || !r;
+    $('monClear').disabled = monBulk;
+    $('monUndo').title = u ? '元に戻す：' + u.label : '';
+    $('monRedo').title = r ? 'やり直す：' + r.label : '';
+    $('monHist').textContent = u ? `元に戻せる操作 ${monHistPos} 回（最新：${u.label}）`
+      : r ? 'これ以上は戻せません。' : 'この画面で行った変更を、新しい順に10回まで戻せます。';
+  }
+  /** まとめて送る。済んだら表を読み直す（ほかの月の操作なら、その月は読み直さない） */
+  async function sendChanges(btn, text, changes, ym) {
+    monBulk = true; renderHistory();
+    const done = busy(btn, text);
+    try {
+      const r = await api('apiAdminSetOrders', changes);
+      monWriteGen++;
+      if (r.skipped) alert(`${r.skipped} 件は、画面を開いたあとでほかの人が変更していた（または利用者が削除された）ため、そのままにしました。`);
+      return r;
+    } finally {
+      done(); monBulk = false; renderHistory();
+      if (month && month.ym === ym) loadMonth();
+    }
+  }
+  function ymText(ym) { const [y, m] = ym.split('-').map(Number); return `${y}年${m}月`; }
+  async function undoRedo(redo) {
+    if (monBulk) return;
+    if (monInflight > 0) return toast('変更を保存しています。終わってからもう一度押してください。');
+    const h = redo ? monHist[monHistPos] : monHist[monHistPos - 1];
+    if (!h) return;
+    const what = redo ? 'やり直し' : '元に戻し';
+    if (!confirm(`次の操作を${what}ますか？（${h.changes.length} マス）\n\n${h.label}${month && month.ym === h.ym ? '' : `\n\n※${ymText(h.ym)}の操作です。`}`)) return;
+    const changes = h.changes.map(c => redo ? c : { uid: c.uid, date: c.date, from: c.to, to: c.from });
+    try {
+      const r = await sendChanges(redo ? $('monRedo') : $('monUndo'), redo ? 'やり直し中…' : '戻し中…', changes, h.ym);
+      monHistPos += redo ? 1 : -1; renderHistory();
+      toast(`${redo ? 'やり直しました' : '元に戻しました'}（${r.changed + r.already} マス）：${h.label}`);
+    } catch (e) { toast(errText(e)); }
+  }
+  $('monUndo').addEventListener('click', () => undoRedo(false));
+  $('monRedo').addEventListener('click', () => undoRedo(true));
+  $('monClear').addEventListener('click', async () => {
+    if (monBulk || !month) return;
+    if (monInflight > 0) return toast('変更を保存しています。終わってからもう一度押してください。');
+    const mon = month, changes = [];
+    mon.rows.forEach(r => r.orders.forEach((o, di) => { if (o) changes.push({ uid: r.id, date: mon.days[di].date, from: true, to: false }); }));
+    if (!changes.length) return toast(`${mon.y}年${mon.m}月には、消す注文がありません。`);
+    const people = mon.rows.filter(r => r.orders.some(Boolean)).length;
+    if (!confirm(`${mon.y}年${mon.m}月の注文 ${changes.length} 食（${people} 人分。検食を含む）を、すべて「注文なし」にします。\n\n本当によろしいですか？\n（間違えたときは「元に戻す」で戻せます。この画面を閉じると戻せなくなります）`)) return;
+    try {
+      const r = await sendChanges($('monClear'), '消しています…', changes, mon.ym);
+      pushHistory(`${mon.y}年${mon.m}月の注文をすべて消す（${changes.length} 食）`, mon.ym, changes);
+      toast(`${mon.y}年${mon.m}月の注文 ${r.changed + r.already} 食を消しました。`, 'cancel');
+    } catch (e) { toast(errText(e)); }
+  });
+
   $('monYm').addEventListener('change', loadMonth);
   $('monPrev').addEventListener('click', () => { $('monYm').value = addMonths($('monYm').value || jstToday().slice(0, 7), -1); loadMonth(); });
   $('monNext').addEventListener('click', () => { $('monYm').value = addMonths($('monYm').value || jstToday().slice(0, 7), 1); loadMonth(); });
